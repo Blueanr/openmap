@@ -1,7 +1,7 @@
 name: openmap
-description: 择途 · 无需密钥的开源模拟地图与驾车导航
+description: 择途 · 高德和百度 Web 服务直连、驾车路线规划与离线模拟导航
 publish_to: none
-version: 0.1.0+1
+version: 0.2.0+2
 
 environment:
   sdk: ^3.13.0

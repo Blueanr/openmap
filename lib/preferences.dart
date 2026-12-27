@@ -18,7 +18,7 @@ class Preferences extends ChangeNotifier {
   );
   static const allowWeb = bool.fromEnvironment(
     'OPENMAP_WEB',
-    defaultValue: false,
+    defaultValue: true,
   );
   final media = MediaPrefs();
   ThemeMode theme = ThemeMode.system;
@@ -26,6 +26,7 @@ class Preferences extends ChangeNotifier {
   final profiles = <Provider, Profile>{};
   Profile? current;
   bool storageError = false;
+  bool legacyRemoved = false;
 
   Future<void> load() async {
     theme =
@@ -35,15 +36,36 @@ class Preferences extends ChangeNotifier {
         ThemeMode.system;
     started = store.getBool('started') ?? false;
     await media.load();
+    profiles.clear();
+    current = null;
+    storageError = false;
     if (!allowWeb) return;
     for (final provider in Provider.values) {
       try {
         final raw = await vault.read(key: provider.name);
         if (raw == null) continue;
-        final p = Profile.decode(jsonDecode(raw));
-        if (p.source == provider && Profile.validUrl(p.url)) {
-          profiles[provider] = p;
+        final record = jsonDecode(raw) as Map<String, dynamic>;
+        // A 0.1 relay token is never a provider key, even if it has the
+        // same shape. Remove only identified obsolete records.
+        if (record['source'] == provider.name &&
+            record['url'] is String &&
+            record['token'] is String &&
+            !record.containsKey('apiKey')) {
+          await vault.delete(key: provider.name);
+          legacyRemoved = true;
+          if (store.getString('current') == provider.name) {
+            await store.remove('current');
+            await store.remove('started');
+            started = false;
+          }
+          continue;
         }
+        final p = Profile.decode(record);
+        if (p.source != provider || p.enabled.isEmpty) {
+          storageError = true;
+          continue;
+        }
+        profiles[provider] = p;
       } catch (_) {
         storageError = true;
       }
@@ -67,8 +89,12 @@ class Preferences extends ChangeNotifier {
   }
 
   Future<void> save(Profile p) async {
+    if (!allowWeb || !Profile.validKey(p.apiKey) || p.enabled.isEmpty) {
+      throw const ServiceError('invalid');
+    }
     await vault.write(key: p.source.name, value: jsonEncode(p.encode()));
     profiles[p.source] = p;
+    legacyRemoved = false;
     await select(p);
   }
 
@@ -86,10 +112,8 @@ class Preferences extends ChangeNotifier {
   }
 
   Future<void> reset() async {
-    if (allowWeb) {
-      for (final source in Provider.values) {
-        await vault.delete(key: source.name);
-      }
+    for (final source in Provider.values) {
+      await vault.delete(key: source.name);
     }
     await media.reset();
     for (final key in ['theme', 'started', 'current']) {
@@ -98,6 +122,7 @@ class Preferences extends ChangeNotifier {
     profiles.clear();
     current = null;
     storageError = false;
+    legacyRemoved = false;
     theme = ThemeMode.system;
     started = false;
     notifyListeners();

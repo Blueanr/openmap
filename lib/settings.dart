@@ -7,8 +7,13 @@ import 'preferences.dart';
 import 'personalization.dart';
 import 'web_service.dart';
 
-const guide = 'https://github.com/Blueanr/openmap/blob/main/server/README.md';
+const guide = 'https://github.com/Blueanr/openmap/blob/main/docs/web-keys.md';
+const _version = '0.2.0';
 const functions = {'map': '静态地图', 'search': '地点搜索', 'plan': '驾车路线'};
+
+extension on Provider {
+  String get keyName => this == Provider.amap ? 'Web 服务 Key' : '服务端 AK';
+}
 
 class SettingsPage extends StatelessWidget {
   const SettingsPage(this.prefs, {super.key});
@@ -80,7 +85,7 @@ class SettingsPage extends StatelessWidget {
                       title: const Text('数据与权限'),
                       content: const SingleChildScrollView(
                         child: Text(
-                          '模拟导航使用虚构道路，无需联网和定位。车标与录音只在本机处理，语音使用设备离线中文音色。\n\n启用 Web 服务后，检测和查询会将相关城市、关键词或坐标发给你配置的个人服务，并由它调用所选地图平台。请先了解双方的数据处理方式。\n\n本应用不保存搜索记录、路线或轨迹。可在地图服务页删除连接并撤回同意，服务端密钥需在平台控制台撤销。',
+                          '模拟导航使用虚构道路，无需联网和定位。车标与录音只在本机处理，语音使用设备离线中文音色。\n\n检测和查询时，手机会通过 HTTPS 将所选平台的密钥、城市、关键词或坐标直接发送给该平台。请先了解平台的数据处理方式、费用与授权要求。\n\n密钥通过本机安全存储保存。本应用不保存搜索记录、路线或轨迹。可在地图服务页删除本机密钥并撤回同意，如需作废密钥请前往平台控制台。',
                         ),
                       ),
                       actions: [
@@ -103,7 +108,7 @@ class SettingsPage extends StatelessWidget {
                   onTap: () => showLicensePage(
                     context: context,
                     applicationName: '择途',
-                    applicationVersion: '0.1.0',
+                    applicationVersion: _version,
                   ),
                 ),
                 ListTile(
@@ -117,7 +122,7 @@ class SettingsPage extends StatelessWidget {
                     if (!await confirm(
                       context,
                       '清除本机数据？',
-                      '将删除车标、录音、偏好与已保存的连接，并撤回同意。服务端凭据须另行撤销。',
+                      '将删除车标、录音、偏好与已保存的密钥，并撤回同意。如需作废密钥，请在平台控制台撤销。',
                       '清除',
                     )) {
                       return;
@@ -138,7 +143,7 @@ class SettingsPage extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 24),
-          const Center(child: Text('择途  0.1.0   ·   Apache-2.0')),
+          const Center(child: Text('择途  $_version   ·   Apache-2.0')),
         ],
       ),
     ),
@@ -146,8 +151,13 @@ class SettingsPage extends StatelessWidget {
 }
 
 class ServicesPage extends StatelessWidget {
-  const ServicesPage(this.prefs, {super.key});
+  const ServicesPage(
+    this.prefs, {
+    super.key,
+    this.createService = WebService.new,
+  });
   final Preferences prefs;
+  final WebService Function(Profile) createService;
 
   Future<void> choose(BuildContext context, Profile? next) async {
     if (prefs.started &&
@@ -191,11 +201,14 @@ class ServicesPage extends StatelessWidget {
             ),
           ),
           const SectionTitle('添加地图服务'),
-          const Text('使用个人部署的 Web 服务。支持静态图、地点搜索与驾车规划。实时导航、车标替换和语音引导仅在模拟模式可用。'),
-          if (!Preferences.allowWeb)
+          if (Preferences.allowWeb)
+            const Text('填入自己申请的密钥，即可直连平台，使用静态地图、地点搜索和驾车规划。实时导航仅供模拟体验。')
+          else
+            const Text('当前为独立演示包，未启用 Web 服务。'),
+          if (prefs.legacyRemoved)
             const Padding(
               padding: EdgeInsets.only(top: 12),
-              child: Text('当前为独立演示包。请在获准后按指南自行构建 Web 服务版。'),
+              child: Text('旧版配置已移除，请重新填写所选平台的密钥。'),
             ),
           if (prefs.storageError) const Text('无法读取安全存储，请解锁后重新打开应用。'),
           for (final source in Provider.values) ...[
@@ -206,7 +219,7 @@ class ServicesPage extends StatelessWidget {
           OutlinedButton.icon(
             onPressed: () => openLink(context, guide),
             icon: const Icon(Icons.menu_book_outlined),
-            label: const Text('个人服务与构建指南'),
+            label: const Text('密钥申请与使用指南'),
           ),
           const SectionTitle('当前安装包'),
           const _Identity(),
@@ -228,8 +241,8 @@ class ServicesPage extends StatelessWidget {
             ),
             subtitle: Text(
               profile == null
-                  ? 'Web 服务 · ${source.crs}'
-                  : '令牌 ••••${profile.token.substring(profile.token.length - 4)}\n${profile.enabled.map((key) => functions[key]).join('、')}',
+                  ? '${source.keyName} · ${source.crs}'
+                  : '${source.keyName} ${profile.maskedKey}\n${profile.enabled.map((key) => functions[key]).join('、')}',
             ),
             trailing: active
                 ? Icon(
@@ -255,17 +268,17 @@ class ServicesPage extends StatelessWidget {
               if (Preferences.allowWeb)
                 TextButton(
                   onPressed: () => configure(context, source),
-                  child: Text(profile == null ? '添加' : '编辑'),
+                  child: Text(profile == null ? '添加' : '编辑与重检'),
                 ),
               if (profile != null)
                 IconButton(
-                  tooltip: '删除连接并撤回同意',
+                  tooltip: '删除密钥并撤回同意',
                   icon: const Icon(Icons.delete_outline),
                   onPressed: () async {
                     if (!await confirm(
                       context,
-                      '删除${source.label}连接？',
-                      '将撤回同意，移除本机连接令牌并清空该服务的路线。平台密钥请在控制台撤销。',
+                      '删除${source.label}密钥？',
+                      '将撤回同意，从本机移除 ${profile.maskedKey} 并清空该服务的路线。平台上的密钥仍然有效，可在控制台撤销。',
                       '删除',
                     )) {
                       return;
@@ -289,7 +302,7 @@ class ServicesPage extends StatelessWidget {
       openLink(context, guide);
       return;
     }
-    pushPage(context, _ConnectPage(prefs, source));
+    pushPage(context, _ConnectPage(prefs, source, createService));
   }
 }
 
@@ -339,18 +352,19 @@ class _IdentityState extends State<_Identity> {
 }
 
 class _ConnectPage extends StatefulWidget {
-  const _ConnectPage(this.prefs, this.source);
+  const _ConnectPage(this.prefs, this.source, this.createService);
   final Preferences prefs;
   final Provider source;
+  final WebService Function(Profile) createService;
   @override
   State<_ConnectPage> createState() => _ConnectState();
 }
 
 class _ConnectState extends State<_ConnectPage> {
-  late final url = TextEditingController(
-    text: widget.prefs.profiles[widget.source]?.url,
-  );
-  final token = TextEditingController();
+  // Keep saved credentials out of the text field and its undo history.
+  final keyInput = TextEditingController();
+  Profile? get saved => widget.prefs.profiles[widget.source];
+  bool get rechecking => saved != null && keyInput.text.isEmpty;
   bool consent = false, busy = false;
   WebService? api;
   final results = <String, String>{};
@@ -358,8 +372,7 @@ class _ConnectState extends State<_ConnectPage> {
   @override
   void dispose() {
     api?.cancel();
-    url.dispose();
-    token.dispose();
+    keyInput.dispose();
     super.dispose();
   }
 
@@ -371,16 +384,14 @@ class _ConnectState extends State<_ConnectPage> {
   }
 
   Future<void> test() async {
+    if (!consent || busy) return;
     FocusScope.of(context).unfocus();
-    final base = url.text.trim().replaceFirst(RegExp(r'/+$'), '');
-    if (!Profile.validUrl(base) ||
-        !RegExp(r'^[a-zA-Z0-9_-]{32,128}$').hasMatch(token.text.trim())) {
-      message(context, '请输入 HTTPS 服务地址与 32–128 位个人服务令牌');
+    final apiKey = rechecking ? saved!.apiKey : keyInput.text.trim();
+    if (!Profile.validKey(apiKey)) {
+      message(context, '请检查${widget.source.keyName}，仅支持 8–128 位字母、数字、下划线和连字符');
       return;
     }
-    final client = WebService(
-      Profile(widget.source, base, token.text.trim(), {}),
-    );
+    final client = widget.createService(Profile(widget.source, apiKey, {}));
     setState(() {
       busy = true;
       tested = null;
@@ -410,8 +421,9 @@ class _ConnectState extends State<_ConnectPage> {
     );
     setState(() {
       busy = false;
+      api = null;
       if (usable.isNotEmpty) {
-        tested = Profile(widget.source, base, client.config.token, usable);
+        tested = Profile(widget.source, apiKey, usable);
       }
     });
   }
@@ -422,7 +434,7 @@ class _ConnectState extends State<_ConnectPage> {
         !await confirm(
           context,
           '启用${widget.source.label}？',
-          '会清空现有搜索、选点和路线，保留车标与语音。此平台原有的本机连接将被替换。',
+          '将保存密钥 ${next.maskedKey} 和本次检测通过的功能，清空现有搜索、选点和路线，保留车标与语音偏好。',
           '确认启用',
         )) {
       return;
@@ -442,58 +454,70 @@ class _ConnectState extends State<_ConnectPage> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text('连接${widget.source.label}')),
+    appBar: AppBar(title: Text(widget.source.label)),
     body: ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: const EdgeInsets.fromLTRB(18, 20, 18, 48),
       children: [
         Text(
-          widget.source == Provider.amap ? '高德 · Web 服务 Key' : '百度 · 服务端 AK',
+          '填写${widget.source.keyName}',
           style: Theme.of(context).textTheme.titleLarge,
         ),
         const SizedBox(height: 8),
-        const Text('请在个人服务端配置平台密钥。这里只填写自己的服务地址与连接令牌，请勿输入平台 Key、AK、私钥或管理密码。'),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            onPressed: () => openLink(context, guide),
-            icon: const Icon(Icons.open_in_new, size: 18),
-            label: const Text('查看部署与配置步骤'),
-          ),
+        const Text('仅限本人申请和使用。请勿输入 SK、安全密钥、签名私钥或管理密码。'),
+        Wrap(
+          children: [
+            TextButton.icon(
+              onPressed: () => openLink(context, widget.source.console),
+              icon: const Icon(Icons.open_in_new, size: 18),
+              label: const Text('申请密钥'),
+            ),
+            TextButton(
+              onPressed: () => openLink(context, widget.source.pricing),
+              child: const Text('费用与配额'),
+            ),
+          ],
         ),
         Panel(
           padding: const EdgeInsets.all(14),
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (saved case final current?) ...[
+                Text('已保存 ${current.maskedKey}，留空可重新检测，填写新密钥可替换。'),
+                const SizedBox(height: 12),
+              ],
               TextField(
-                controller: url,
+                controller: keyInput,
                 enabled: !busy,
                 onChanged: (_) => clear(),
+                keyboardType: TextInputType.visiblePassword,
+                enableIMEPersonalizedLearning: false,
+                enableSuggestions: false,
                 autocorrect: false,
-                keyboardType: TextInputType.url,
-                decoration: const InputDecoration(
-                  labelText: '个人服务地址',
-                  hintText: 'https://maps.example.com',
+                autofillHints: null,
+                spellCheckConfiguration:
+                    const SpellCheckConfiguration.disabled(),
+                obscureText: true,
+                decoration: InputDecoration(
+                  labelText: widget.source.keyName,
+                  prefixIcon: const Icon(Icons.key_rounded),
                 ),
               ),
               const SizedBox(height: 12),
-              TextField(
-                controller: token,
-                enabled: !busy,
-                onChanged: (_) => clear(),
-                enableSuggestions: false,
-                autocorrect: false,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: '个人服务令牌',
-                  hintText: 'OPENMAP_TOKEN',
-                ),
+              Text(
+                '手机通过 HTTPS 直连${widget.source.label}，发送密钥和查询所需的城市、关键词或坐标。检测使用北京公开地标，不读取设备位置。',
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                '启用后密钥存入本机安全存储。设备被控制时仍可能泄露。切换网络可能改变出口 IP，导致白名单校验失败。需要额外签名的密钥无法使用。',
               ),
               CheckboxListTile(
                 contentPadding: EdgeInsets.zero,
                 controlAffinity: ListTileControlAffinity.leading,
                 value: consent,
                 title: const Text(
-                  '已确认服务归属和平台授权，同意发送样例及后续查询数据。检测会调用三个接口，可能消耗配额。',
+                  '已确认平台授权并同意直连。检测会调用三个接口，可能消耗配额或产生费用。',
                   style: TextStyle(fontSize: 14),
                 ),
                 onChanged: busy
@@ -507,7 +531,13 @@ class _ConnectState extends State<_ConnectPage> {
                 width: double.infinity,
                 child: FilledButton(
                   onPressed: !consent || busy ? null : test,
-                  child: Text(busy ? '处理中…' : '检测服务'),
+                  child: Text(
+                    busy
+                        ? '处理中…'
+                        : rechecking
+                        ? '重新检测'
+                        : '检测服务',
+                  ),
                 ),
               ),
               if (busy && tested == null)
@@ -526,6 +556,11 @@ class _ConnectState extends State<_ConnectPage> {
           ),
         ),
         const SectionTitle('功能检测'),
+        if (!busy && results.isNotEmpty && tested == null && saved != null)
+          const Padding(
+            padding: EdgeInsets.only(bottom: 10),
+            child: Text('本次检测未通过，原密钥及功能保持不变。'),
+          ),
         Panel(
           child: Column(
             children: [

@@ -1,8 +1,8 @@
 # 择途 · OpenMap
 
-一个用 Flutter 和 Rust 开发的开源地图应用，面向 Android 10+ 和 iOS 15+。你可以在虚构的澜城试一段导航，也可以自行部署个人服务，用高德或百度的 **Web 服务密钥** 查地点、看地图和规划驾车路线。
+一个用 Flutter 和 Rust 开发的开源地图应用，面向 Android 10+ 和 iOS 15+。在 App 里填入自己申请的 **高德 Web 服务 Key** 或 **百度服务端 AK**，手机即可向所选平台请求静态地图、地点搜索和驾车路线。无需部署服务器。
 
-**当前是 0.1.0 预览版。** 真实地图只提供行前规划。只有模拟模式会显示转向引导、移动的车标和语音播报。请勿用于实际驾驶。
+**当前是 0.2.0 预览版。** 真实地图只提供行前规划。只有免密钥模拟模式会显示转向引导、移动的车标和语音播报。请勿用于实际驾驶。
 
 <p>
   <img src="docs/map.png" width="24%" alt="模拟地图首页">
@@ -11,7 +11,16 @@
   <img src="docs/personalize.png" width="24%" alt="深色主题车标与语音设置">
 </p>
 
-[需求文档](PRD.md) · [高德与百度接入指南](server/README.md) · [Rust 接口](native/README.md) · [验收与扩展](docs/acceptance.md) · [许可](LICENSE)
+[高德与百度接入指南](docs/web-keys.md) · [原始需求](PRD.md) · [Rust 接口](native/README.md) · [验收与扩展](docs/acceptance.md) · [许可](LICENSE)
+
+## 接入高德和百度
+
+1. 在[高德控制台](https://console.amap.com/dev/key/app)申请 Web 服务 Key，或在[百度控制台](https://lbsyun.baidu.com/apiconsole/key)申请服务端 AK。只用一家也可以。每人使用自己的凭据和配额。
+2. 首次打开点「添加地图服务」，或进入「设置 → 地图服务」。选择平台，填入该平台的一个密钥。不要输入 SK、签名私钥或管理密码。
+3. 确认使用权限和数据用途后点「检测服务」。应用会使用北京公开地标测试三个接口，可能消耗配额。检查结果后点「启用服务」或「仅启用可用功能」。
+4. 输入城市和地点，选择目的地及起点即可查看驾车方案。切换服务会清空旧搜索、选点和路线，保留车标和语音偏好。
+
+**使用前请核对**平台许可、费用、手机网络的出口 IP 和接口权限。要求额外数字签名或 SN 的配置无法仅凭一个 Key 使用。详见[密钥说明与排错](docs/web-keys.md)。0.1 版用户升级后需重新填写平台密钥。
 
 ## 先体验
 
@@ -21,22 +30,13 @@
 
 在「设置 → 导航个性化」中可以导入车标、裁剪、旋转、预览右转、选用设备离线中文音色，或给出发和到达各加一条自录提示。设备没有可用中文语音时仍有图文引导。
 
-| 能力 | 独立模拟模式 | 个人 Web 服务模式 |
+| 能力 | 独立模拟模式 | Web 服务直连模式 |
 | --- | --- | --- |
 | 地图 | 自绘虚构路网，支持拖动、缩放、长按 | 原厂静态图，地点缩放、路线预览，保留平台标识 |
 | 搜索 | 澜城 25 个示例地点 | 按城市和关键词检索，可手输本服务坐标 |
 | 规划 | 最多三条模拟路线 | 按上游结果展示距离、耗时、分步说明和可用费用 |
 | 导航 | 前台模拟、偏航重算、静音和到达 | 实时引导未接入，禁用开始按钮 |
-| 数据 | 不请求定位，不调用平台 | 仅在主动检测或查询时连接个人服务，无自动换源 |
-
-## 接入高德和百度
-
-1. 在[高德控制台](https://console.amap.com/dev/key/app)申请 **Web 服务 Key**，或在[百度控制台](https://lbsyun.baidu.com/apiconsole/key)申请 **服务端 AK**。只用一家也可以。请确认平台授权、服务端出口 IP、接口和额度。
-2. 按[部署指南](server/README.md)在自己的服务器配置 `AMAP_KEY`、`BAIDU_AK` 和独立生成的 `OPENMAP_TOKEN`。服务使用 Node.js 22+，没有额外 npm 依赖。手机需要能访问已配置有效证书的 HTTPS 地址。
-3. 在获准使用的前提下构建个人版。打开「添加地图服务」，选择平台，填入个人服务地址和连接令牌。平台密钥始终留在服务端。检测会向所选平台发送北京公开地标样例，三项请求可能计入额度。通过后手动启用。
-4. 只启用检测成功的功能。高德采用 GCJ-02，百度采用 BD-09。切换会清空搜索、选点和路线。连接可以删除，服务端密钥在平台控制台单独撤销。
-
-默认构建为独立演示版，不接受 Web 连接。没有内置平台密钥、公共代理、真实地图数据或用户轨迹。仓库不提供任何第三方平台的使用授权。
+| 数据 | 不请求定位，不调用平台 | 主动检测或查询时通过 HTTPS 直连所选平台，无自动换源 |
 
 ## 从源码构建
 
@@ -53,10 +53,10 @@ dart run tool/build_native.dart android
 flutter build apk --release
 ```
 
-个人 Web 服务版改用以下构建命令。
+默认构建支持填写个人密钥和免密钥模拟。如需仅含演示入口的版本，使用以下命令。
 
 ```powershell
-flutter build apk --release --dart-define=OPENMAP_WEB=true
+flutter build apk --release --dart-define=OPENMAP_WEB=false
 ```
 
 输出在 `build/app/outputs/flutter-apk/app-release.apk`。两种构建使用同一包名，输出文件会相互覆盖。当前 Gradle 使用本机调试证书签名，适用于本地安装测试。正式分发前需配置自己的发布签名，并重新核对授权。调试运行可把 `flutter build apk --release` 换为 `flutter run`。
@@ -72,7 +72,7 @@ dart run tool/build_native.dart ios
 flutter build ios --no-codesign
 ```
 
-安装到真机时打开 `ios/Runner.xcworkspace` 配置 Team、Bundle ID 并签名。个人版同样使用 `--dart-define=OPENMAP_WEB=true`。更改 Rust 代码后，重新运行目标平台的 `build_native.dart` 命令再构建应用。
+安装到真机时打开 `ios/Runner.xcworkspace` 配置 Team、Bundle ID 并签名。更改 Rust 代码后，重新运行目标平台的 `build_native.dart` 命令再构建应用。
 
 ## 测试
 
@@ -81,15 +81,14 @@ flutter pub get
 dart run tool/build_native.dart host
 cargo test --locked --manifest-path native/Cargo.toml
 cargo clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
-node --test server/*.test.mjs
 flutter analyze --no-pub
-flutter test --no-pub --dart-define=OPENMAP_WEB=true
+flutter test --no-pub
 ```
 
-测试不需要平台密钥。界面测试直接加载主机 Rust 库，使用本地模拟响应代替平台接口。公开仓库的[构建任务](.github/workflows/check.yml)包括上述检查、Android 演示包和 iOS 无签名构建。真机、账户权限和发布条件见[验收清单](docs/acceptance.md)。
+测试不需要平台密钥。界面测试直接加载主机 Rust 库，使用本地模拟响应代替平台接口。公开仓库的[构建任务](.github/workflows/check.yml)包括上述检查、Android 测试包和 iOS 无签名构建。真机、账户权限和发布条件见[验收清单](docs/acceptance.md)。
 
 ## 隐私与许可证
 
-- 无账号、无广告和埋点。应用不持久化关键词、搜索结果、路线和轨迹。地图服务的 HTTPS 地址和连接令牌通过 Android Keystore 保护的加密存储或 iOS Keychain 保存。
-- 导入素材存放在设备的私有目录，图片经裁剪重新编码。手机端可在设置中清除素材、偏好和本机连接。服务端和地图平台的数据处理由各自的配置与协议决定。
+- 无需注册择途账号。应用不持久化关键词、搜索结果、路线和轨迹。启用后的密钥通过 Android Keystore 保护的加密存储或 iOS Keychain 保存，设置列表仅显示末四位。
+- 导入素材存放在设备的私有目录，图片经裁剪重新编码。手机端可在设置中清除素材、偏好和密钥。平台上的凭据需到对应控制台撤销。
 - 自有源码按 [Apache-2.0](LICENSE) 开放。Flutter 插件、Rust 依赖、平台 API 和用户自行导入的素材遵循各自许可。应用内「设置 → 开源许可」可查阅 Flutter 依赖说明。

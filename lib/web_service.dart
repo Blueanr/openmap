@@ -1,10 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:http/http.dart' as http;
 
-import 'core.dart';
+import 'core.dart' show Json;
+
+part 'provider_codec.dart';
 
 enum Provider {
   amap(
@@ -12,16 +16,28 @@ enum Provider {
     'GCJ-02',
     'https://console.amap.com/dev/key/app',
     'https://lbs.amap.com/pages/base_service_price',
+    'restapi.amap.com',
+    'key',
   ),
   baidu(
     '百度地图',
     'BD-09',
     'https://lbsyun.baidu.com/apiconsole/key',
     'https://lbsyun.baidu.com/cashier/quota',
+    'api.map.baidu.com',
+    'ak',
   );
 
-  const Provider(this.label, this.crs, this.console, this.pricing);
+  const Provider(
+    this.label,
+    this.crs,
+    this.console,
+    this.pricing,
+    this._host,
+    this._keyParam,
+  );
   final String label, crs, console, pricing;
+  final String _host, _keyParam;
 }
 
 class ServiceError implements Exception {
@@ -29,48 +45,56 @@ class ServiceError implements Exception {
   final String code;
   @override
   String toString() => switch (code) {
-    'auth' => '平台鉴权失败，请检查 Web 服务密钥类型和服务器 IP 白名单',
-    'token' => '连接令牌不正确，请核对个人服务配置',
-    'missing' => '个人服务尚未配置此平台的 Web 服务密钥',
+    'auth' => '平台鉴权失败，请核对高德 Web 服务 Key 或百度服务端 AK 及其有效期',
+    'ip' => '当前网络的出口 IP 未获授权，请核对平台 IP 白名单。切换网络可能改变出口 IP',
+    'signature' => '当前密钥需要额外签名。此应用仅支持 Key 或 AK 鉴权，请勿输入签名私钥',
     'quota' => '额度或并发受限，请查看平台控制台',
     'permission' => '服务未开通，请在控制台核对接口权限',
-    'timeout' => '等待超过 8 秒，请检查连接后重试',
-    'network' => '网络不可用或无法连接个人服务，请检查地址与证书',
+    'timeout' => '请求超时，请检查网络后重试',
+    'network' => '无法连接地图平台，请检查网络',
     'invalid' => '参数不正确，请检查城市或起终点',
     'mismatch' => '数据来源或坐标系不匹配，已停止处理',
     'empty' => '没有可用路线，请更换起终点',
-    _ => '服务暂不可用，请核对地址或稍后重试',
+    'cancelled' => '已取消请求',
+    _ => '地图服务暂不可用，请稍后重试',
   };
 }
 
 class Profile {
-  Profile(this.source, this.url, this.token, this.enabled);
+  Profile(this.source, this.apiKey, Set<String> enabled)
+    : enabled = Set.unmodifiable(enabled);
   final Provider source;
-  final String url, token;
+  final String apiKey;
   final Set<String> enabled;
-  static bool validUrl(String input) {
-    final uri = Uri.tryParse(input);
-    return uri != null &&
-        uri.scheme == 'https' &&
-        uri.host.isNotEmpty &&
-        uri.userInfo.isEmpty &&
-        !uri.hasQuery &&
-        !uri.hasFragment &&
-        !input.contains(RegExp(r'\s'));
-  }
 
+  static bool validKey(String input) =>
+      RegExp(r'^[a-zA-Z0-9_-]{8,128}$').hasMatch(input);
+  String get maskedKey =>
+      validKey(apiKey) ? '••••${apiKey.substring(apiKey.length - 4)}' : '••••';
+
+  // Only serialize for the OS-protected credential store.
   Json encode() => {
     'source': source.name,
-    'url': url,
-    'token': token,
+    'apiKey': apiKey,
     'enabled': enabled.toList(),
   };
-  factory Profile.decode(Json data) => Profile(
-    Provider.values.byName(data['source']),
-    data['url'],
-    data['token'],
-    (data['enabled'] as List).cast<String>().toSet(),
-  );
+  factory Profile.decode(Json data) {
+    final provider = Provider.values
+        .where((item) => item.name == data['source'])
+        .firstOrNull;
+    final key = data['apiKey'];
+    final enabled = data['enabled'];
+    if (data.containsKey('token') ||
+        data.containsKey('url') ||
+        provider == null ||
+        key is! String ||
+        !validKey(key) ||
+        enabled is! List ||
+        !enabled.every(const {'map', 'search', 'plan'}.contains)) {
+      throw const FormatException('请重新配置地图服务密钥');
+    }
+    return Profile(provider, key, enabled.cast<String>().toSet());
+  }
 }
 
 class WebPlace {
@@ -78,18 +102,16 @@ class WebPlace {
   final Provider source;
   final String name, address;
   final double lng, lat;
-  Json coords(Provider expected) {
-    if (source != expected) throw const ServiceError('mismatch');
-    return {'service': source.name, 'crs': source.crs, 'lng': lng, 'lat': lat};
-  }
 
-  factory WebPlace.parse(Provider source, Json row) => WebPlace(
-    source,
-    row['name'],
-    row['address'] ?? '',
-    (row['lng'] as num).toDouble(),
-    (row['lat'] as num).toDouble(),
-  );
+  String _coordinates(Provider expected, {bool driving = false}) {
+    if (source != expected) throw const ServiceError('mismatch');
+    if (!_validPair([lng, lat])) throw const ServiceError('invalid');
+    // Only the Baidu driving request uses lat,lng. Both providers return
+    // polylines and accept static map overlays in lng,lat order.
+    return _formatPair(
+      driving && source == Provider.baidu ? [lat, lng] : [lng, lat],
+    );
+  }
 }
 
 class WebRoute {
@@ -108,8 +130,15 @@ class WebRoute {
   final List<List<num>> points;
 }
 
-// A new request has a private client. Closing it aborts stale searches and
-// ensures the bearer token cannot follow a redirect to another host.
+enum _Endpoint {
+  search('/v3/place/text', '/place/v2/search'),
+  route('/v5/direction/driving', '/directionlite/v1/driving'),
+  map('/v3/staticmap', '/staticimage/v2');
+
+  const _Endpoint(this.amap, this.baidu);
+  final String amap, baidu;
+}
+
 class WebService {
   WebService(this.config, {http.Client Function()? client})
     : _client = client ?? http.Client.new;
@@ -117,6 +146,8 @@ class WebService {
   final http.Client Function() _client;
   final _pending = <http.Client>{};
   Provider get source => config.source;
+  bool get _amap => source == Provider.amap;
+
   void cancel() {
     for (final client in _pending.toList()) {
       client.close();
@@ -124,39 +155,48 @@ class WebService {
     _pending.clear();
   }
 
-  Future<Json> _request(String action, Json payload) async {
-    if (!Profile.validUrl(config.url)) throw const ServiceError('invalid');
+  // Both platforms require the credential in the URL. Never return raw
+  // request, parser or provider errors, even for an HTTP 200 error body.
+  Future<Uint8List> _request(
+    _Endpoint endpoint,
+    Map<String, String> params,
+  ) async {
+    if (!Profile.validKey(config.apiKey)) throw const ServiceError('auth');
     final client = _client();
     _pending.add(client);
     try {
-      final request =
-          http.Request(
-              'POST',
-              Uri.parse('${config.url}/v1/${source.name}/$action'),
-            )
-            ..followRedirects = false
-            ..headers.addAll({
-              'Authorization': 'Bearer ${config.token}',
-              'Content-Type': 'application/json; charset=utf-8',
-            })
-            ..body = jsonEncode(payload);
-      Future<Json> fetch() async {
+      final uri = Uri.https(
+        source._host,
+        _amap ? endpoint.amap : endpoint.baidu,
+        {...params, source._keyParam: config.apiKey},
+      );
+      final request = http.Request('GET', uri)
+        ..followRedirects = false
+        ..headers['Cache-Control'] = 'no-store';
+      Future<Uint8List> fetch() async {
         final response = await client.send(request);
+        if (!_pending.contains(client)) throw const ServiceError('cancelled');
+        if (response.statusCode != 200) {
+          throw ServiceError(switch (response.statusCode) {
+            401 => 'auth',
+            403 => 'permission',
+            429 => 'quota',
+            408 || 504 => 'timeout',
+            _ => 'unavailable',
+          });
+        }
+        final limit = endpoint == _Endpoint.map
+            ? 2 * 1024 * 1024
+            : 4 * 1024 * 1024;
         final bytes = BytesBuilder(copy: false);
         await for (final chunk in response.stream) {
-          bytes.add(chunk);
-          if (bytes.length > 4 * 1024 * 1024) {
+          if (!_pending.contains(client)) throw const ServiceError('cancelled');
+          if (bytes.length + chunk.length > limit) {
             throw const ServiceError('unavailable');
           }
+          bytes.add(chunk);
         }
-        final data = jsonDecode(utf8.decode(bytes.takeBytes())) as Json;
-        if (response.statusCode != 200 || data['error'] != null) {
-          throw ServiceError(data['error'] ?? 'unavailable');
-        }
-        if (data['service'] != source.name || data['crs'] != source.crs) {
-          throw const ServiceError('mismatch');
-        }
-        return data;
+        return bytes.takeBytes();
       }
 
       return await fetch().timeout(const Duration(seconds: 8));
@@ -164,36 +204,58 @@ class WebService {
       throw const ServiceError('timeout');
     } on ServiceError {
       rethrow;
-    } on http.ClientException {
-      throw const ServiceError('network');
     } catch (_) {
-      throw const ServiceError('unavailable');
+      throw ServiceError(_pending.contains(client) ? 'network' : 'cancelled');
     } finally {
-      _pending.remove(client);
-      client.close();
+      if (_pending.remove(client)) client.close();
     }
   }
 
   Future<List<WebPlace>> search(String city, String query) async {
-    final data = await _request('search', {'city': city, 'query': query});
-    return (data['places'] as List)
-        .cast<Json>()
-        .map((row) => WebPlace.parse(source, row))
-        .toList();
+    city = _searchText(city, 50);
+    query = _searchText(query, 80);
+    final bytes = await _request(
+      _Endpoint.search,
+      _amap
+          ? {
+              'keywords': query,
+              'city': city,
+              'citylimit': 'true',
+              'offset': '15',
+              'output': 'json',
+            }
+          : {
+              'query': query,
+              'region': city,
+              'city_limit': 'true',
+              'page_size': '15',
+              'output': 'json',
+            },
+    );
+    final data = _decode(bytes, source, _Endpoint.search);
+    return _places(source, data[_amap ? 'pois' : 'results']);
   }
 
   Future<List<WebRoute>> plan(WebPlace from, WebPlace to) async {
-    final data = await _request('route', {
-      'from': from.coords(source),
-      'to': to.coords(source),
+    final origin = from._coordinates(source, driving: true);
+    final destination = to._coordinates(source, driving: true);
+    if (origin == destination) throw const ServiceError('invalid');
+    final bytes = await _request(_Endpoint.route, {
+      'origin': origin,
+      'destination': destination,
+      if (_amap) ...{
+        'show_fields': 'cost,polyline',
+        'strategy': '32',
+      } else ...{
+        'coord_type': 'bd09ll',
+        'ret_coordtype': 'bd09ll',
+        'steps_info': '1',
+      },
     });
-    final routes = (data['routes'] as List)
-        .cast<Json>()
-        .take(3)
-        .map((row) => WebRoute(source, row))
-        .toList();
-    if (routes.isEmpty) throw const ServiceError('empty');
-    return routes;
+    final data = _decode(bytes, source, _Endpoint.route);
+    final result = data[_amap ? 'route' : 'result'];
+    if (result is! Json) throw const ServiceError('unavailable');
+    return _routes(source, result[_amap ? 'paths' : 'routes']);
   }
 
   Future<Uint8List> map(
@@ -204,12 +266,14 @@ class WebService {
     if (route != null && route.source != source) {
       throw const ServiceError('mismatch');
     }
-    final data = await _request('map', {
-      'point': point.coords(source),
-      'zoom': zoom,
-      if (route != null && route.points.length >= 2) 'points': route.points,
-    });
-    return base64Decode(data['image']);
+    final center = point._coordinates(source);
+    final bytes = await _request(
+      _Endpoint.map,
+      _mapParams(source, center, zoom, route?.points),
+    );
+    if (_image(bytes)) return bytes;
+    _decode(bytes, source, _Endpoint.map);
+    throw const ServiceError('unavailable');
   }
 
   // Probe public landmarks only. Never send device location or an old query.
@@ -219,7 +283,7 @@ class WebService {
   Future<void> probe(String feature) async {
     switch (feature) {
       case 'map':
-        await map(sample);
+        await _verifyMap(await map(sample));
       case 'search':
         await search('北京', '北京站');
       case 'plan':

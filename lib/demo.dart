@@ -569,7 +569,9 @@ class _DemoState extends State<Demo> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 7),
         Text(
-          '先在虚构的澜城试一段路，或连接自己的地图服务。',
+          Preferences.allowWeb
+              ? '用自己的高德 Key 或百度 AK 查路线，也可以先在澜城体验模拟导航。'
+              : '在虚构的澜城体验模拟导航，无需联网或定位。',
           style: TextStyle(
             height: 1.5,
             fontSize: 15,
@@ -578,15 +580,23 @@ class _DemoState extends State<Demo> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 20),
         FilledButton.icon(
-          onPressed: () => widget.prefs.select(null),
-          icon: const Icon(Icons.navigation_rounded),
-          label: const Text('先体验'),
+          onPressed: Preferences.allowWeb
+              ? widget.onServices
+              : () => widget.prefs.select(null),
+          icon: const Icon(
+            Preferences.allowWeb ? Icons.add_rounded : Icons.navigation_rounded,
+          ),
+          label: const Text(Preferences.allowWeb ? '添加地图服务' : '先体验'),
         ),
         const SizedBox(height: 10),
         OutlinedButton.icon(
-          onPressed: widget.onServices,
-          icon: const Icon(Icons.add_rounded),
-          label: const Text('添加地图服务'),
+          onPressed: Preferences.allowWeb
+              ? () => widget.prefs.select(null)
+              : widget.onServices,
+          icon: const Icon(
+            Preferences.allowWeb ? Icons.navigation_rounded : Icons.add_rounded,
+          ),
+          label: const Text(Preferences.allowWeb ? '先体验' : '添加地图服务'),
         ),
       ],
     ),

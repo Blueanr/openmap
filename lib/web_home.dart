@@ -362,7 +362,7 @@ class _WorkspaceState extends State<_Workspace> {
           Text(
             start
                 ? '前往 ${_to!.name}'
-                : '查询通过个人服务转发至${profile.source.label}，会消耗平台额度。',
+                : '查询将直接发送至${profile.source.label}，可能消耗平台额度。',
             style: TextStyle(color: colors.onSurfaceVariant),
           ),
         ],
@@ -468,7 +468,7 @@ class _WorkspaceState extends State<_Workspace> {
       );
       yield const SizedBox(height: 6);
       yield Text(
-        'Web 服务不支持实时导航，不读取设备位置。',
+        '当前版本仅提供行前规划，不读取设备位置。',
         style: TextStyle(color: colors.onSurfaceVariant),
       );
     }
@@ -577,7 +577,7 @@ class _WorkspaceState extends State<_Workspace> {
         icon: const Icon(Icons.navigation),
         label: const Text('开始导航'),
       );
-      yield const Center(child: Text('Web 服务仅支持规划，无法实时导航。'));
+      yield const Center(child: Text('当前版本仅支持规划，未接入实时导航。'));
       yield const SectionTitle('分步指引');
       if (_route!.steps.isEmpty) yield const Text('平台未返回分步指引');
       for (final (i, step) in _route!.steps.indexed) {

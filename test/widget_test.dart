@@ -120,6 +120,14 @@ void main() {
       await tap(t, '添加地图服务');
       expect(find.text('高德地图'), findsOneWidget);
       expect(find.text('百度地图'), findsOneWidget);
+      if (Preferences.allowWeb) {
+        await screenshot(t, 'services');
+        await tap(t, '高德地图');
+        expect(find.byType(TextField), findsOneWidget);
+        await screenshot(t, 'key');
+        await t.binding.handlePopRoute();
+        await t.pumpAndSettle();
+      }
       await tap(t, '澜城 · 模拟导航');
       await t.tap(find.byTooltip('设置'));
       await t.pumpAndSettle();

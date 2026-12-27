@@ -10,7 +10,7 @@ import 'package:openmap/web_service.dart';
 
 class _Service extends WebService {
   _Service(Set<String> modules, [Provider provider = Provider.amap])
-    : super(Profile(provider, 'https://test.invalid', 'local', modules));
+    : super(Profile(provider, 'x' * 32, modules));
 
   final pending = <Completer<List<WebPlace>>>[];
   final maps = <(WebPlace, WebRoute?, int)>[];
@@ -163,7 +163,7 @@ void main() {
       await _tap(tester, find.text('搜索'));
       service.pending.last.completeError(const ServiceError('timeout'));
       await tester.pump();
-      expect(find.textContaining('8 秒'), findsOneWidget);
+      expect(find.textContaining('超时'), findsOneWidget);
       await _tap(tester, find.text('重试'));
       expect(service.pending, hasLength(3));
       await _open(tester, _Service({'plan'}, Provider.baidu));
