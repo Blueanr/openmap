@@ -1,0 +1,3 @@
+ZETU_LIBRARY[sdk=iphoneos*] = device
+ZETU_LIBRARY[sdk=iphonesimulator*] = simulator
+OTHER_LDFLAGS = $(inherited) -Wl,-u,_zetu_call -Wl,-u,_zetu_free -Wl,-export_dynamic "$(SRCROOT)/Rust/$(ZETU_LIBRARY).a"

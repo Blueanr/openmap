@@ -44,8 +44,9 @@ void android() {
   final clang = File(
     '$ndk/toolchains/llvm/prebuilt/$host-x86_64/bin/clang${Platform.isWindows ? '.exe' : ''}',
   );
-  if (!clang.existsSync())
+  if (!clang.existsSync()) {
     throw StateError('请安装 Android NDK $ndkVersion，未找到 ${clang.path}');
+  }
   for (final abi in androidAbis.entries) {
     final triple = abi.value;
     final prefix = 'CARGO_TARGET_${triple.replaceAll('-', '_').toUpperCase()}';
