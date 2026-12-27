@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 import 'package:http/http.dart' as http;
 
 import 'core.dart' show Json;
+import 'route_tracker.dart';
 
 part 'provider_codec.dart';
 
@@ -55,6 +56,9 @@ class ServiceError implements Exception {
     'invalid' => '参数不正确，请检查城市或起终点',
     'mismatch' => '数据来源或坐标系不匹配，已停止处理',
     'empty' => '没有可用路线，请更换起终点',
+    'geometry' => '路线缺少连续的路段或指引，请重新规划或选择其他路线',
+    'unstable' => '连续偏离路线，已暂停自动重算，请确认定位后重试',
+    'conversion' => '平台未能转换定位坐标，请检查坐标转换服务的权限',
     'cancelled' => '已取消请求',
     _ => '地图服务暂不可用，请稍后重试',
   };
@@ -115,7 +119,7 @@ class WebPlace {
 }
 
 class WebRoute {
-  WebRoute(this.source, Json row)
+  WebRoute(this.source, Json row, {this.legs = const []})
     : meters = (row['meters'] as num).round(),
       seconds = (row['seconds'] as num).round(),
       tolls = row['tolls'],
@@ -128,11 +132,22 @@ class WebRoute {
   final num? tolls;
   final List<String> steps;
   final List<List<num>> points;
+  // Only full, per-step geometry is suitable for live progress and speech.
+  final List<RouteLeg> legs;
+  late final List<List<num>> geometry = legs
+      .expand((leg) => leg.points)
+      .toList();
+  late final bool navigable =
+      meters > 0 &&
+      seconds > 0 &&
+      legs.every((leg) => leg.instruction.isNotEmpty) &&
+      RouteTracker(legs).usable;
 }
 
 enum _Endpoint {
   search('/v3/place/text', '/place/v2/search'),
   route('/v5/direction/driving', '/directionlite/v1/driving'),
+  convert('/v3/assistant/coordinate/convert', '/geoconv/v2/'),
   map('/v3/staticmap', '/staticimage/v2');
 
   const _Endpoint(this.amap, this.baidu);
@@ -271,6 +286,72 @@ class WebService {
       _Endpoint.map,
       _mapParams(source, center, zoom, route?.points),
     );
+    if (_image(bytes)) return bytes;
+    _decode(bytes, source, _Endpoint.map);
+    throw const ServiceError('unavailable');
+  }
+
+  /// Convert a system WGS-84 fix using only the selected platform's service.
+  Future<WebPlace> locate(double lng, double lat) async {
+    if (!_validPair([lng, lat])) throw const ServiceError('invalid');
+    final raw = _formatPair([lng, lat]);
+    final response = await _request(
+      _Endpoint.convert,
+      _amap
+          ? {'coordsys': 'gps', 'locations': raw, 'output': 'json'}
+          : {'coords': raw, 'model': '2', 'output': 'json'},
+    );
+    final data = _decode(response, source, _Endpoint.convert);
+    final rows = data['result'];
+    final pair = _amap
+        ? _pair(data['locations'])
+        : rows is List && rows.length == 1 && rows.first is Json
+        ? _pair({'lng': rows.first['x'], 'lat': rows.first['y']})
+        : null;
+    if (pair == null ||
+        (pair.first - lng).abs() > .1 ||
+        (pair.last - lat).abs() > .1) {
+      throw const ServiceError('conversion');
+    }
+    return WebPlace(source, '我的位置', '', pair.first, pair.last);
+  }
+
+  /// One complete, attributed provider image. Never request a tile grid.
+  Future<Uint8List> frame(
+    WebPlace center, {
+    required int zoom,
+    required int width,
+    required int height,
+    List<List<num>> path = const [],
+    WebPlace? marker,
+  }) async {
+    if (zoom < 4 ||
+        zoom > 17 ||
+        width < 1 ||
+        width > 1024 ||
+        height < 1 ||
+        height > 1024) {
+      throw const ServiceError('invalid');
+    }
+    final line = _visiblePath(center, path, zoom, width, height);
+    final point = marker?._coordinates(source);
+    final params = <String, String>{
+      if (_amap)
+        'size': '$width*$height'
+      else ...{
+        'width': '$width',
+        'height': '$height',
+        'coordtype': 'bd09ll',
+      },
+      _amap ? 'location' : 'center': center._coordinates(source),
+      'zoom': '$zoom',
+      if (point != null) 'markers': _amap ? 'mid,0xE45238,B:$point' : point,
+      if (line != null) ...{
+        'paths': _amap ? '6,0x1366E9,1,,:$line' : line,
+        if (!_amap) 'pathStyles': '0x1366E9,6,1',
+      },
+    };
+    final bytes = await _request(_Endpoint.map, params);
     if (_image(bytes)) return bytes;
     _decode(bytes, source, _Endpoint.map);
     throw const ServiceError('unavailable');

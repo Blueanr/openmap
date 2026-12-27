@@ -8,7 +8,7 @@ import 'personalization.dart';
 import 'web_service.dart';
 
 const guide = 'https://github.com/Blueanr/openmap/blob/main/docs/web-keys.md';
-const _version = '0.2.0';
+const _version = '0.3.0';
 const functions = {'map': '静态地图', 'search': '地点搜索', 'plan': '驾车路线'};
 
 extension on Provider {
@@ -85,7 +85,7 @@ class SettingsPage extends StatelessWidget {
                       title: const Text('数据与权限'),
                       content: const SingleChildScrollView(
                         child: Text(
-                          '模拟导航使用虚构道路，无需联网和定位。车标与录音只在本机处理，语音使用设备离线中文音色。\n\n检测和查询时，手机会通过 HTTPS 将所选平台的密钥、城市、关键词或坐标直接发送给该平台。请先了解平台的数据处理方式、费用与授权要求。\n\n密钥通过本机安全存储保存。本应用不保存搜索记录、路线或轨迹。可在地图服务页删除本机密钥并撤回同意，如需作废密钥请前往平台控制台。',
+                          '模拟导航使用虚构道路，无需联网和定位。车标与录音只在本机处理，语音使用设备离线中文音色。\n\n检测和查询时，手机会通过 HTTPS 将所选平台的密钥、城市、关键词或坐标直接发送给该平台。启动定位或导航后，手机将向该平台持续发送 GPS 坐标进行转换和地图更新，偏航时重新算路。切后台会暂停，不申请后台定位。请先了解数据用途、费用与授权要求。\n\n密钥通过本机安全存储保存。本应用不保存搜索记录、路线或轨迹。可在地图服务页删除本机密钥并撤回同意，如需作废密钥请前往平台控制台。',
                         ),
                       ),
                       actions: [
@@ -202,7 +202,7 @@ class ServicesPage extends StatelessWidget {
           ),
           const SectionTitle('添加地图服务'),
           if (Preferences.allowWeb)
-            const Text('填入自己申请的密钥，即可直连平台，使用静态地图、地点搜索和驾车规划。实时导航仅供模拟体验。')
+            const Text('使用自己的密钥直连平台，查看地图、搜索和规划路线。前台导航还需要精确定位、坐标转换权限和完整路线。')
           else
             const Text('当前为独立演示包，未启用 Web 服务。'),
           if (prefs.legacyRemoved)
@@ -506,7 +506,7 @@ class _ConnectState extends State<_ConnectPage> {
               ),
               const SizedBox(height: 12),
               Text(
-                '手机通过 HTTPS 直连${widget.source.label}，发送密钥和查询所需的城市、关键词或坐标。检测使用北京公开地标，不读取设备位置。',
+                '手机通过 HTTPS 直连${widget.source.label}，发送密钥和查询所需的城市、关键词或坐标。检测及地图初始视图使用北京公开地标，不读取设备位置。使用实时定位时另行授权。',
               ),
               const SizedBox(height: 8),
               const Text(
@@ -573,8 +573,8 @@ class _ConnectState extends State<_ConnectPage> {
                       : null,
                 ),
               const ListTile(
-                title: Text('实时导航、车标、语音'),
-                subtitle: Text('Web 服务规划版未接入'),
+                title: Text('实时定位与前台导航 · 实验功能'),
+                subtitle: Text('使用时验证坐标转换和路段详情。支持自定义车标与本机语音。'),
               ),
             ],
           ),

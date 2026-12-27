@@ -4,10 +4,14 @@ import 'package:flutter/material.dart';
 
 import 'core.dart' show distanceLabel, minutes;
 import 'design.dart';
+import 'device_location.dart';
+import 'live_guide.dart';
+import 'live_position.dart';
+import 'map_browser.dart';
+import 'personalization.dart';
 import 'web_service.dart';
 
-/// The provider workspace never creates a simulated map or a navigation
-/// session. Changing credentials also replaces the entire in-memory workspace.
+/// Changing credentials replaces the entire in-memory workspace.
 class WebHome extends StatelessWidget {
   const WebHome({
     super.key,
@@ -15,12 +19,16 @@ class WebHome extends StatelessWidget {
     required this.onSettings,
     required this.onServices,
     this.service,
+    this.media,
+    this.device = const DeviceLocation(),
   });
 
   final Profile profile;
   final VoidCallback onSettings;
   final VoidCallback onServices;
   final WebService? service;
+  final MediaPrefs? media;
+  final DeviceLocation device;
 
   @override
   Widget build(BuildContext context) =>
@@ -50,6 +58,8 @@ class _WorkspaceState extends State<_Workspace> {
   bool get _canMap => profile.enabled.contains('map');
   bool get _canPlan => profile.enabled.contains('plan');
   late bool _manual = !_canSearch;
+  late bool _browse = _canMap;
+  bool _fromGps = false, _opening = false;
   _Field? _field = _Field.destination;
   List<WebPlace>? _places;
   WebPlace? _from, _to;
@@ -162,6 +172,7 @@ class _WorkspaceState extends State<_Workspace> {
     setState(() {
       _stop();
       _field = field;
+      _browse = false;
       _places = null;
       _query.clear();
       _lng.clear();
@@ -170,17 +181,91 @@ class _WorkspaceState extends State<_Workspace> {
   }
 
   void _back() {
-    if (_field != null && _to != null) {
+    if (_browse) {
+      _setBrowser(false);
+    } else if (_field != null && _to != null) {
       _edit(null);
     } else {
       _discardMap();
       _from = _to = null;
       _routes = [];
       _edit(_Field.destination);
+      _browse = _canMap;
     }
   }
 
-  void _choose(WebPlace place) {
+  void _setBrowser(bool visible) {
+    _top();
+    setState(() {
+      _stop();
+      _browse = visible;
+    });
+  }
+
+  Future<void> _useGps() async {
+    if (_opening) return;
+    _opening = true;
+    _top();
+    setState(_stop);
+    final result = await showDialog<WebPlace>(
+      context: context,
+      builder: (_) => OriginDialog(
+        device: widget.home.device,
+        service: widget.home.service ?? WebService(profile),
+      ),
+    );
+    _opening = false;
+    if (mounted && result != null) _choose(result, gps: true);
+  }
+
+  Future<void> _navigate() async {
+    final route = _route;
+    final target = _to;
+    final media = widget.home.media;
+    if (_opening ||
+        route == null ||
+        target == null ||
+        !route.navigable ||
+        !_canMap ||
+        media == null) {
+      return;
+    }
+    _opening = true;
+    try {
+      if (!await confirm(
+            context,
+            '开始前台导航？',
+            '${_fromGps ? '起点变化时将从当前位置重新规划。' : '已手选起点，开始后将从手机当前位置重新规划。'}\n\n'
+                '${locationExplanation(profile.source)}偏航时会向同一平台重新算路。\n\n'
+                '实验性路线引导，可能误判路口和立交。请以现场交通标志为准，勿在驾驶时操作手机。切后台或锁屏会暂停。'
+                '${media.voiceAvailable ? '' : '当前无可用中文语音，仅有图文引导。'}',
+            '同意并开始',
+          ) ||
+          !mounted) {
+        return;
+      }
+      await pushPage<void>(
+        context,
+        LiveGuide(
+          profile: profile,
+          route: route,
+          destination: target,
+          media: media,
+          manualStart: !_fromGps,
+          device: widget.home.device,
+          service: widget.home.service,
+        ),
+      );
+    } finally {
+      _opening = false;
+    }
+  }
+
+  void _choose(WebPlace place, {bool gps = false}) {
+    if (place.source != profile.source) {
+      message(context, '地点来源不符，请重新选择');
+      return;
+    }
     final origin = _field == _Field.origin;
     if (origin && place.lng == _to!.lng && place.lat == _to!.lat) {
       setState(() => _error = '起点和终点相同，请更换地点');
@@ -191,6 +276,7 @@ class _WorkspaceState extends State<_Workspace> {
     _routes = [];
     _zoom = 15;
     if (origin) {
+      _fromGps = gps;
       _from = place;
       _plan();
     } else {
@@ -246,57 +332,77 @@ class _WorkspaceState extends State<_Workspace> {
 
   @override
   Widget build(BuildContext context) {
-    final canBack = _to != null;
+    final canBack = _to != null || _canMap && !_browse;
     return PopScope(
       canPop: !canBack,
       onPopInvokedWithResult: (popped, _) {
         if (!popped && canBack) _back();
       },
       child: Scaffold(
-        appBar: AppBar(
-          automaticallyImplyLeading: false,
-          leading: canBack
-              ? BackButton(onPressed: _back)
-              : const Padding(
-                  padding: EdgeInsets.all(11),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.all(Radius.circular(10)),
-                    child: CustomPaint(painter: BrandIcon()),
+        appBar: _browse
+            ? null
+            : AppBar(
+                automaticallyImplyLeading: false,
+                leading: canBack
+                    ? BackButton(onPressed: _back)
+                    : const Padding(
+                        padding: EdgeInsets.all(11),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.all(Radius.circular(10)),
+                          child: CustomPaint(painter: BrandIcon()),
+                        ),
+                      ),
+                title: TextButton(
+                  onPressed: widget.home.onServices,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          profile.source.label,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 17,
+                          ),
+                        ),
+                      ),
+                      const Icon(Icons.expand_more),
+                    ],
                   ),
                 ),
-          title: TextButton(
-            onPressed: widget.home.onServices,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Flexible(
-                  child: Text(
-                    profile.source.label,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 17,
-                    ),
+                actions: [
+                  IconButton(
+                    onPressed: widget.home.onSettings,
+                    tooltip: '设置',
+                    icon: const Icon(Icons.settings_outlined),
                   ),
-                ),
-                const Icon(Icons.expand_more),
-              ],
-            ),
-          ),
-          actions: [
-            IconButton(
-              onPressed: widget.home.onSettings,
-              tooltip: '设置',
-              icon: const Icon(Icons.settings_outlined),
-            ),
-          ],
-        ),
+                ],
+              ),
         body: SafeArea(
-          child: ListView(
-            controller: _scroll,
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
-            children: [if (_field != null) ..._editor() else ..._details()],
-          ),
+          child: _browse
+              ? MapBrowser(
+                  profile: profile,
+                  device: widget.home.device,
+                  service: widget.home.service,
+                  onSearch: () => _setBrowser(false),
+                  onPick: (p, gps) => _choose(p, gps: gps),
+                  onBack: () => _setBrowser(false),
+                  onSettings: widget.home.onSettings,
+                  onServices: widget.home.onServices,
+                  initial: _to ?? _service.sample,
+                  destination: _to,
+                  start: _field == _Field.origin,
+                  route: _field == null ? _route : null,
+                )
+              : ListView(
+                  controller: _scroll,
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
+                  children: [
+                    if (_field != null) ..._editor() else ..._details(),
+                  ],
+                ),
         ),
       ),
     );
@@ -368,6 +474,24 @@ class _WorkspaceState extends State<_Workspace> {
         ],
       ),
     );
+    if (start || _canMap) {
+      yield Wrap(
+        children: [
+          if (start)
+            TextButton.icon(
+              onPressed: _useGps,
+              icon: const Icon(Icons.my_location),
+              label: const Text('从我的位置出发'),
+            ),
+          if (_canMap)
+            TextButton.icon(
+              onPressed: () => _setBrowser(true),
+              icon: const Icon(Icons.map_outlined),
+              label: const Text('地图选点'),
+            ),
+        ],
+      );
+    }
     yield Panel(
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -468,7 +592,7 @@ class _WorkspaceState extends State<_Workspace> {
       );
       yield const SizedBox(height: 6);
       yield Text(
-        '当前版本仅提供行前规划，不读取设备位置。',
+        '仅在主动定位或导航时申请位置权限。',
         style: TextStyle(color: colors.onSurfaceVariant),
       );
     }
@@ -505,6 +629,16 @@ class _WorkspaceState extends State<_Workspace> {
   }
 
   Iterable<Widget> _details() sync* {
+    if (_canMap && _loading == null) {
+      yield Align(
+        alignment: Alignment.centerRight,
+        child: TextButton.icon(
+          onPressed: () => _setBrowser(true),
+          icon: const Icon(Icons.open_in_full),
+          label: const Text('查看大图'),
+        ),
+      );
+    }
     yield Panel(
       child: Column(
         children: [
@@ -559,7 +693,17 @@ class _WorkspaceState extends State<_Workspace> {
     }
     yield const SizedBox(height: 12);
     if (_from == null) {
-      yield FilledButton.icon(
+      if (_canPlan) {
+        yield FilledButton.icon(
+          onPressed: () {
+            _edit(_Field.origin);
+            _useGps();
+          },
+          icon: const Icon(Icons.my_location_rounded),
+          label: const Text('从我的位置出发'),
+        );
+      }
+      yield TextButton.icon(
         onPressed: _canPlan ? () => _edit(_Field.origin) : null,
         icon: const Icon(Icons.directions),
         label: const Text('去这里'),
@@ -573,11 +717,24 @@ class _WorkspaceState extends State<_Workspace> {
       }
       yield const SizedBox(height: 8);
       yield FilledButton.icon(
-        onPressed: null,
+        onPressed: _canMap && _route!.navigable && widget.home.media != null
+            ? _navigate
+            : null,
         icon: const Icon(Icons.navigation),
         label: const Text('开始导航'),
       );
-      yield const Center(child: Text('当前版本仅支持规划，未接入实时导航。'));
+      yield Center(
+        child: Text(
+          !_canMap
+              ? '导航需先启用地图服务。'
+              : !_route!.navigable
+              ? '缺少连续的路线或分步指引，仅可预览。'
+              : _fromGps
+              ? '需要精确定位，锁屏或切后台将暂停。'
+              : '手选路线供预览，导航将从实时位置重新规划。',
+          textAlign: TextAlign.center,
+        ),
+      );
       yield const SectionTitle('分步指引');
       if (_route!.steps.isEmpty) yield const Text('平台未返回分步指引');
       for (final (i, step) in _route!.steps.indexed) {

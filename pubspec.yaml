@@ -1,7 +1,7 @@
 name: openmap
-description: 择途 · 高德和百度 Web 服务直连、驾车路线规划与离线模拟导航
+description: 择途 · 高德和百度 Web 服务直连、实时定位、前台驾车引导与离线模拟
 publish_to: none
-version: 0.2.0+2
+version: 0.3.0+3
 
 environment:
   sdk: ^3.13.0

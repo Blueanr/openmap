@@ -16,6 +16,15 @@ class _Service extends WebService {
   final maps = <(WebPlace, WebRoute?, int)>[];
   final plans = <(WebPlace, WebPlace)>[];
   Uint8List? image;
+  @override
+  Future<Uint8List> frame(
+    WebPlace center, {
+    required int zoom,
+    required int width,
+    required int height,
+    List<List<num>> path = const [],
+    WebPlace? marker,
+  }) async => throw const ServiceError('network');
 
   @override
   Future<List<WebPlace>> search(String city, String query) {
@@ -70,6 +79,13 @@ Future<void> _open(WidgetTester tester, _Service service) async {
     ),
   );
   await tester.pumpAndSettle();
+  if (service.config.enabled.contains('map')) {
+    await _tap(
+      tester,
+      find.text(service.config.enabled.contains('search') ? '搜地点或地址' : '输入坐标'),
+    );
+    await tester.pumpAndSettle();
+  }
   expect(service.pending, isEmpty);
   expect(service.maps, isEmpty);
   expect(service.plans, isEmpty);
@@ -124,7 +140,7 @@ void main() {
     await _tap(tester, find.byTooltip('放大'));
     expect(service.maps.last.$3, 16);
     await _tap(tester, find.byType(BackButton));
-    expect(find.text('想去哪里？'), findsOneWidget);
+    expect(find.text('输入坐标'), findsOneWidget);
     expect(service.pending, isEmpty);
     expect(service.plans, isEmpty);
   });

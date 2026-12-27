@@ -21,6 +21,11 @@ Json _decode(Uint8List bytes, Provider source, _Endpoint endpoint) {
   final amap = source == Provider.amap;
   if (body['status'].toString() == (amap ? '1' : '0')) return body;
   final code = int.tryParse(body[amap ? 'infocode' : 'status'].toString());
+  if (endpoint == _Endpoint.convert &&
+      !amap &&
+      const {4, 24, 25, 26, 27, 28, 29}.contains(code)) {
+    throw const ServiceError('conversion');
+  }
   if (!amap && code == 7 && endpoint == _Endpoint.search) {
     return {'results': []};
   }
@@ -151,29 +156,36 @@ List<WebRoute> _routes(Provider source, Object? rows) {
       r'</?(?:b|strong|font|span)\b[^>]{0,200}>',
       caseSensitive: false,
     );
+    String instruction(Json step) =>
+        _string(step['instruction']).replaceAll(clean, '').trim();
     final instructions = steps
         .whereType<Json>()
-        .map(
-          (step) => _string(step['instruction']).replaceAll(clean, '').trim(),
-        )
+        .map(instruction)
         .where((s) => s.isNotEmpty);
+    final legs = _geometry(steps, amap ? 'polyline' : 'path', instruction);
     routes.add(
       WebRoute(source, {
         'meters': meters,
         'seconds': seconds,
         if (tolls != null && tolls >= 0) 'tolls': tolls,
         'steps': instructions.toList(),
-        'points': _geometry(steps, amap ? 'polyline' : 'path'),
-      }),
+        'points': _reduce(legs.expand((leg) => leg.points).toList()),
+      }, legs: legs),
     );
   }
   if (routes.isEmpty) throw const ServiceError('unavailable');
   return routes;
 }
 
-List<List<double>> _geometry(List<dynamic> steps, String key) {
-  final points = <List<double>>[];
+List<RouteLeg> _geometry(
+  List<dynamic> steps,
+  String key,
+  String Function(Json) instruction,
+) {
+  final legs = <RouteLeg>[];
+  var count = 0;
   for (final step in steps) {
+    final points = <List<num>>[];
     if (step is! Json || _string(step[key]).isEmpty) return [];
     for (final part in _string(step[key]).split(';')) {
       if (part.trim().isEmpty) continue;
@@ -184,16 +196,60 @@ List<List<double>> _geometry(List<dynamic> steps, String key) {
           points.last.last != p.last) {
         points.add(p);
       }
-      if (points.length > 100000) return [];
+      if (++count > 100000) return [];
     }
+    if (points.isEmpty) return [];
+    if (legs.isNotEmpty) {
+      final last = legs.last.points.last;
+      final dx =
+          (points.first.first - last.first) *
+          math.cos(last.last * math.pi / 180);
+      final dy = points.first.last - last.last;
+      if (math.sqrt(dx * dx + dy * dy) * 111195 > 12) return [];
+    }
+    legs.add(RouteLeg(instruction(step), points));
   }
-  return _reduce(points);
+  return legs;
+}
+
+// Clip the input range before simplifying so long trips retain detail in
+// the visible neighborhood. Keep crossing segments even if both ends lie
+// outside the frame. This only affects drawing, never GPS matching.
+String? _visiblePath(
+  WebPlace center,
+  List<List<num>> path,
+  int zoom,
+  int width,
+  int height,
+) {
+  if (path.length < 2) return null;
+  if (path.length > 100000 || !path.every(_validPair)) {
+    throw const ServiceError('invalid');
+  }
+  final degrees = center.source == Provider.baidu
+      ? (1 << (18 - zoom)) / 111319.49
+      : 360 / (256 * (1 << zoom));
+  final dx = degrees * width * .8, dy = degrees * height * .8;
+  var start = -1, end = -1;
+  for (var i = 1; i < path.length; i++) {
+    final a = path[i - 1], b = path[i];
+    if (math.min(a.first, b.first) > center.lng + dx ||
+        math.max(a.first, b.first) < center.lng - dx ||
+        math.min(a.last, b.last) > center.lat + dy ||
+        math.max(a.last, b.last) < center.lat - dy) {
+      continue;
+    }
+    if (start < 0) start = i - 1;
+    end = i;
+  }
+  if (start < 0) return null;
+  return _reduce(path.sublist(start, end + 1)).map(_formatPair).join(';');
 }
 
 // Keep existing vertices, splitting first at the largest deviation. The static
 // map has a URL budget and is a preview only, never input to guidance.
 const _maxPoints = 60;
-List<List<double>> _reduce(List<List<double>> points) {
+List<List<num>> _reduce(List<List<num>> points) {
   if (points.length <= _maxPoints) return points;
   final keep = [0, points.length - 1];
   while (keep.length < _maxPoints) {

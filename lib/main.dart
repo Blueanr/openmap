@@ -39,6 +39,7 @@ class OpenMap extends StatelessWidget {
             return WebHome(
               key: ObjectKey(profile),
               profile: profile,
+              media: prefs.media,
               onSettings: settings,
               onServices: services,
             );

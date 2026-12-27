@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreLocation
 import Flutter
 import UIKit
 import UniformTypeIdentifiers
@@ -6,6 +7,7 @@ import UniformTypeIdentifiers
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let media = GuidanceMedia()
+  private var location: ForegroundLocation?
 
   override func application(
     _ application: UIApplication,
@@ -20,6 +22,159 @@ import UniformTypeIdentifiers
       name: "openmap/media", binaryMessenger: engineBridge.applicationRegistrar.messenger()
     )
     channel.setMethodCallHandler(media.handle)
+    location = ForegroundLocation(messenger: engineBridge.applicationRegistrar.messenger())
+  }
+}
+
+private final class ForegroundLocation: NSObject, CLLocationManagerDelegate {
+  private let channel: FlutterMethodChannel
+  private var session: Int?
+  private var manager: CLLocationManager?
+  private var latest = Date.distantPast
+  private var requested = false
+  private var previousIdleSetting: Bool?
+
+  init(messenger: FlutterBinaryMessenger) {
+    channel = FlutterMethodChannel(name: "openmap/location", binaryMessenger: messenger)
+    super.init()
+    channel.setMethodCallHandler { [weak self] call, result in
+      self?.handle(call, result: result)
+    }
+    for name in [UIApplication.didEnterBackgroundNotification, UIScene.didEnterBackgroundNotification] {
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(leaveForeground(_:)), name: name, object: nil
+      )
+    }
+  }
+
+  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "start":
+      stop()
+      guard let id = call.arguments as? Int, UIApplication.shared.applicationState != .background
+      else {
+        result(FlutterError(code: "background", message: nil, details: nil))
+        return
+      }
+      session = id
+      // Create only on demand, on the main thread. Core Location reports its
+      // initial authorization through locationManagerDidChangeAuthorization.
+      let source = CLLocationManager()
+      manager = source
+      source.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+      source.activityType = .automotiveNavigation
+      source.distanceFilter = kCLDistanceFilterNone
+      source.pausesLocationUpdatesAutomatically = false
+      source.delegate = self
+    case "stop":
+      if let id = call.arguments as? Int, id == session { stop() }
+    case "openSettings":
+      guard let url = URL(string: UIApplication.openSettingsURLString) else {
+        result(FlutterError(code: "unavailable", message: nil, details: nil))
+        return
+      }
+      UIApplication.shared.open(url, options: [:]) { opened in
+        if opened {
+          result(nil)
+        } else {
+          result(FlutterError(code: "unavailable", message: nil, details: nil))
+        }
+      }
+      return
+    case "awake":
+      awake(call.arguments as? Bool == true)
+    default:
+      result(FlutterMethodNotImplemented)
+      return
+    }
+    result(nil)
+  }
+
+  private func awake(_ enabled: Bool) {
+    let application = UIApplication.shared
+    if enabled && application.applicationState != .background {
+      if previousIdleSetting == nil { previousIdleSetting = application.isIdleTimerDisabled }
+      application.isIdleTimerDisabled = true
+    } else if let previous = previousIdleSetting {
+      application.isIdleTimerDisabled = previous
+      previousIdleSetting = nil
+    }
+  }
+
+  @objc private func leaveForeground(_ notification: Notification) {
+    awake(false)
+    fail("background")
+  }
+
+  private func stop() {
+    manager?.stopUpdatingLocation()
+    manager?.delegate = nil
+    manager = nil
+    session = nil
+    requested = false
+    latest = .distantPast
+  }
+
+  private func fail(_ code: String) {
+    guard let id = session else { return }
+    stop()
+    channel.invokeMethod("update", arguments: ["session": id, "error": code])
+  }
+
+  private func denied() {
+    guard let id = session else { return }
+    // The global switch can take time to read. Recheck the watch id on return.
+    DispatchQueue.global(qos: .userInitiated).async {
+      let enabled = CLLocationManager.locationServicesEnabled()
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self, self.session == id else { return }
+        self.fail(enabled ? "denied" : "disabled")
+      }
+    }
+  }
+
+  func locationManagerDidChangeAuthorization(_ source: CLLocationManager) {
+    guard source === manager else { return }
+    switch source.authorizationStatus {
+    case .notDetermined:
+      if !requested {
+        requested = true
+        source.requestWhenInUseAuthorization()
+      }
+    case .authorizedAlways, .authorizedWhenInUse:
+      guard source.accuracyAuthorization == .fullAccuracy else { return fail("approximate") }
+      source.startUpdatingLocation()
+    case .restricted:
+      fail("restricted")
+    case .denied:
+      denied()
+    @unknown default:
+      fail("unavailable")
+    }
+  }
+
+  func locationManager(_ source: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    guard source === manager, let id = session, let fix = locations.last,
+      source.accuracyAuthorization == .fullAccuracy,
+      UIApplication.shared.applicationState != .background,
+      fix.horizontalAccuracy >= 0, fix.timestamp > latest,
+      (-10.0...2.0).contains(fix.timestamp.timeIntervalSinceNow) else { return }
+    latest = fix.timestamp
+    var data: [String: Any] = [
+      "session": id, "lng": fix.coordinate.longitude, "lat": fix.coordinate.latitude,
+      "time": Int64(fix.timestamp.timeIntervalSince1970 * 1000),
+      "accuracy": fix.horizontalAccuracy
+    ]
+    if fix.speed >= 0 { data["speed"] = fix.speed }
+    if fix.course >= 0 { data["bearing"] = fix.course }
+    channel.invokeMethod("update", arguments: data)
+  }
+
+  func locationManager(_ source: CLLocationManager, didFailWithError error: Error) {
+    guard source === manager else { return }
+    let code = (error as? CLError)?.code
+    if code == .locationUnknown { return } // A temporary loss can recover.
+    if code == .denied { denied() } else { fail("unavailable") }
   }
 }
 

@@ -570,7 +570,7 @@ class _DemoState extends State<Demo> with WidgetsBindingObserver {
         const SizedBox(height: 7),
         Text(
           Preferences.allowWeb
-              ? '用自己的高德 Key 或百度 AK 查路线，也可以先在澜城体验模拟导航。'
+              ? '用自己的高德 Key 或百度 AK 看地图、定位和导航，也可以在澜城体验模拟行程。'
               : '在虚构的澜城体验模拟导航，无需联网或定位。',
           style: TextStyle(
             height: 1.5,

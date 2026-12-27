@@ -13,6 +13,7 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
+    private var location: ForegroundLocation? = null
     private var output: GuidanceAudio? = null
     private var picker: MethodChannel.Result? = null
     private val worker = Executors.newSingleThreadExecutor()
@@ -21,6 +22,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        location = ForegroundLocation(this, flutterEngine.dartExecutor.binaryMessenger)
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "openmap/media")
         val audio = GuidanceAudio(this, channel)
         output = audio
@@ -127,12 +129,33 @@ class MainActivity : FlutterActivity() {
         return output.toByteArray()
     }
 
+    override fun onStart() {
+        super.onStart()
+        location?.foreground = true
+    }
+
+    override fun onStop() {
+        location?.leaveForeground()
+        super.onStop()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        if (requestCode == ForegroundLocation.REQUEST) {
+            location?.permissionResult()
+        } else {
+            super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        }
+    }
+
     override fun onPause() {
         output?.stop()
         super.onPause()
     }
 
     override fun onDestroy() {
+        location?.close()
         output?.close()
         worker.shutdownNow()
         super.onDestroy()

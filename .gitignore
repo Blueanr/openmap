@@ -54,3 +54,5 @@ app.*.map.json
 .env.*
 *.p12
 *.mobileprovision
+*.apk
+/android/.kotlin/
