@@ -69,7 +69,7 @@ void ios() {
   const simArm = 'aarch64-apple-ios-sim';
   const simIntel = 'x86_64-apple-ios';
   for (final triple in [device, simArm, simIntel]) {
-    compile(triple, {'IPHONEOS_DEPLOYMENT_TARGET': '15.0'});
+    compile(triple, {'IPHONEOS_DEPLOYMENT_TARGET': '15.5'});
   }
   String library(String triple) =>
       'native/target/$triple/release/libzetu_core.a';

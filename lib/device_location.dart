@@ -64,6 +64,7 @@ class LocationFailure implements Exception {
     'approximate' => '当前仅允许大致位置，请在系统设置中开启精确位置。',
     'disabled' => '系统定位服务已关闭，请开启后重试。',
     'background' => '已离开前台，定位已停止。',
+    'ended' => '已从系统通知结束导航',
     'invalid' => '设备返回的位置无效，请重新定位。',
     'timeout' => '定位超时，请到开阔处重试。',
     _ => '无法使用设备定位，请检查系统设置后重试。',
@@ -139,6 +140,19 @@ class DeviceLocation {
   }
 
   Future<void> openSettings() => _command('openSettings');
+
+  Future<bool> background(bool enabled) async {
+    try {
+      return await _channel.invokeMethod<bool>('background', enabled) == true;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  Future<void> summary(String text) =>
+      _command('summary', text).ignoreFailure();
 
   /// Keeping the display awake is optional. Do not interrupt navigation
   /// when a host does not support this request.

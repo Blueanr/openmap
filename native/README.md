@@ -35,5 +35,5 @@ cargo clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warn
 
 ## 能力和素材
 
-- `op=capabilities` 取 `installed`、`licensed`、`verified`、`permitted` 四个字符串数组的交集，返回 `enabled`。已定义能力包括 `map`、`search`、`plan`、`navigation`、`marker`、`voice`、`background`。
+- `op=capabilities` 取 `installed`、`licensed`、`verified`、`permitted` 四个字符串数组的交集，返回 `enabled`。已定义能力包括 `map`、`locate`、`search`、`plan`、`navigation`、`marker`、`voice`、`background`。
 - `op=asset` 检查解码器给出的元数据，成功返回 `{"valid":true}`。`kind=image` 需要 `format`、`bytes`、`width`、`height`、`frames`、`visible`。`kind=audio` 需要 `format`、`bytes`、`durationMs`。调用者仍需在解码前限制文件大小，校验文件内容并处理解码失败。

@@ -61,12 +61,6 @@ Json _decode(Uint8List bytes, Provider source, _Endpoint endpoint) {
       : switch (code) {
           210 => 'ip',
           211 => 'signature',
-          500 when endpoint == _Endpoint.map => 'auth',
-          502 ||
-          503 ||
-          504 ||
-          505 ||
-          506 when endpoint == _Endpoint.map => 'invalid',
           5 ||
           101 ||
           102 ||
@@ -169,7 +163,6 @@ List<WebRoute> _routes(Provider source, Object? rows) {
         'seconds': seconds,
         if (tolls != null && tolls >= 0) 'tolls': tolls,
         'steps': instructions.toList(),
-        'points': _reduce(legs.expand((leg) => leg.points).toList()),
       }, legs: legs),
     );
   }
@@ -210,160 +203,4 @@ List<RouteLeg> _geometry(
     legs.add(RouteLeg(instruction(step), points));
   }
   return legs;
-}
-
-// Clip the input range before simplifying so long trips retain detail in
-// the visible neighborhood. Keep crossing segments even if both ends lie
-// outside the frame. This only affects drawing, never GPS matching.
-String? _visiblePath(
-  WebPlace center,
-  List<List<num>> path,
-  int zoom,
-  int width,
-  int height,
-) {
-  if (path.length < 2) return null;
-  if (path.length > 100000 || !path.every(_validPair)) {
-    throw const ServiceError('invalid');
-  }
-  final degrees = center.source == Provider.baidu
-      ? (1 << (18 - zoom)) / 111319.49
-      : 360 / (256 * (1 << zoom));
-  final dx = degrees * width * .8, dy = degrees * height * .8;
-  var start = -1, end = -1;
-  for (var i = 1; i < path.length; i++) {
-    final a = path[i - 1], b = path[i];
-    if (math.min(a.first, b.first) > center.lng + dx ||
-        math.max(a.first, b.first) < center.lng - dx ||
-        math.min(a.last, b.last) > center.lat + dy ||
-        math.max(a.last, b.last) < center.lat - dy) {
-      continue;
-    }
-    if (start < 0) start = i - 1;
-    end = i;
-  }
-  if (start < 0) return null;
-  return _reduce(path.sublist(start, end + 1)).map(_formatPair).join(';');
-}
-
-// Keep existing vertices, splitting first at the largest deviation. The static
-// map has a URL budget and is a preview only, never input to guidance.
-const _maxPoints = 60;
-List<List<num>> _reduce(List<List<num>> points) {
-  if (points.length <= _maxPoints) return points;
-  final keep = [0, points.length - 1];
-  while (keep.length < _maxPoints) {
-    double best = 0;
-    int index = 0, insert = 0;
-    for (var i = 1; i < keep.length; i++) {
-      final a = points[keep[i - 1]], b = points[keep[i]];
-      final dx = b.first - a.first, dy = b.last - a.last;
-      final length2 = dx * dx + dy * dy;
-      for (var j = keep[i - 1] + 1; j < keep[i]; j++) {
-        final u = points[j].first - a.first, v = points[j].last - a.last;
-        final t = length2 == 0
-            ? 0.0
-            : ((u * dx + v * dy) / length2).clamp(0.0, 1.0);
-        final x = u - t * dx, y = v - t * dy;
-        final delta = x * x + y * y;
-        if (delta > best) {
-          best = delta;
-          index = j;
-          insert = i;
-        }
-      }
-    }
-    if (best == 0) break;
-    keep.insert(insert, index);
-  }
-  return [for (final index in keep) points[index]];
-}
-
-String _bounds(List<List<num>> points) {
-  final min = <num>[], max = <num>[];
-  for (var i = 0; i < 2; i++) {
-    final values = points.map((p) => p[i]);
-    final low = values.reduce(math.min), high = values.reduce(math.max);
-    final pad = math.max((high - low) * .13, .001);
-    final limit = i == 0 ? 180 : 90;
-    min.add(math.max(low - pad, -limit));
-    max.add(math.min(high + pad, limit));
-  }
-  return '${_formatPair(min)};${_formatPair(max)}';
-}
-
-Map<String, String> _mapParams(
-  Provider source,
-  String center,
-  int zoom,
-  List<List<num>>? points,
-) {
-  if (zoom < 4 || zoom > 17) throw const ServiceError('invalid');
-  final amap = source == Provider.amap;
-  final size = amap
-      ? {'size': '660*380'}
-      : {'width': '660', 'height': '380', 'coordtype': 'bd09ll'};
-  if (points == null || points.length < 2) {
-    return {
-      ...size,
-      'zoom': '$zoom',
-      amap ? 'location' : 'center': center,
-      'markers': amap ? 'mid,0x1366E9,A:$center' : center,
-    };
-  }
-  if (points.length > _maxPoints || !points.every(_validPair)) {
-    throw const ServiceError('invalid');
-  }
-  final line = points.map(_formatPair).join(';');
-  final start = _formatPair(points.first), end = _formatPair(points.last);
-  return amap
-      ? {
-          ...size,
-          'paths': '6,0x1366E9,1,,:$line',
-          'markers': 'mid,0x168653,A:$start|mid,0xE45238,B:$end',
-        }
-      : {
-          ...size,
-          'paths': line,
-          'pathStyles': '0x1366E9,6,1',
-          'markers': '$start|$end',
-          'bbox': _bounds(points),
-        };
-}
-
-bool _image(Uint8List bytes) {
-  if (bytes.length < 8) return false;
-  final header = ByteData.sublistView(bytes);
-  return (header.getUint32(0) == 0x89504e47 &&
-          header.getUint32(4) == 0x0d0a1a0a) ||
-      (header.getUint16(0) == 0xffd8 && bytes[2] == 0xff);
-}
-
-// A successful HTTP response may still be a truncated file. Decode one frame
-// before allowing a profile to claim that the static-map capability works.
-Future<void> _verifyMap(Uint8List bytes) async {
-  try {
-    final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-    try {
-      final descriptor = await ui.ImageDescriptor.encoded(buffer);
-      try {
-        if (descriptor.width > 2048 || descriptor.height > 2048) {
-          throw const ServiceError('unavailable');
-        }
-        final codec = await descriptor.instantiateCodec();
-        try {
-          final frame = await codec.getNextFrame();
-          frame.image.dispose();
-        } finally {
-          codec.dispose();
-        }
-      } finally {
-        descriptor.dispose();
-      }
-    } finally {
-      buffer.dispose();
-    }
-  } catch (_) {
-    throw const ServiceError('unavailable');
-  }
 }

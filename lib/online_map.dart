@@ -1,15 +1,18 @@
 import 'dart:async';
-import 'dart:math' as math;
-import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:maplibre_gl/maplibre_gl.dart';
 
+import 'design.dart';
 import 'personalization.dart';
+import 'vector_projection.dart';
+import 'vector_style.dart';
 import 'web_service.dart';
 
-/// A single, complete, north-up image from the provider's Static Map API.
-/// Keep the frame out of ImageCache. Never tile, crop or persist it.
+/// One native renderer for browsing, route previews and guidance. Marker
+/// updates edit a local GeoJSON source without replacing the basemap.
 class OnlineMap extends StatefulWidget {
   const OnlineMap({
     super.key,
@@ -21,596 +24,413 @@ class OnlineMap extends StatefulWidget {
     this.path = const [],
     this.media,
     this.initialZoom = 15,
-    this.controlsTop = 10,
     this.follow = true,
     this.onPick,
     this.onPan,
-    this.service,
+    this.controlsTop = 10,
+    this.preview = false,
   });
-
   final Profile profile;
   final WebPlace center;
   final WebPlace? marker, position;
-  final double bearing;
+  final double bearing, controlsTop;
   final List<List<num>> path;
   final MediaPrefs? media;
   final int initialZoom;
-  final double controlsTop;
-  final bool follow;
+  final bool follow, preview;
   final ValueChanged<WebPlace>? onPick;
   final VoidCallback? onPan;
-  final WebService? service;
-
   @override
   OnlineMapState createState() => OnlineMapState();
 }
 
-const _minZoom = 4, _maxZoom = 17;
-const _radians = math.pi / 180;
-
-bool _same(WebPlace? a, WebPlace? b) =>
-    a?.source == b?.source && a?.lng == b?.lng && a?.lat == b?.lat;
-
-// Local screen projection only. Input is already in the provider's CRS.
-// AMap uses Web Mercator. Baidu's 18th level has 1 projected m/px.
-// Approximate local BD-09 deltas with an ellipsoidal Mercator. The official
-// API draws the actual route and destination. No GPS conversion happens here.
-// https://lbsyun.baidu.com/docs/jsapi/jsapi4/guide/concept/zoom
-// https://lbs.amap.com/api/javascript-api-v2/guide/abc/components
-class _Frame {
-  _Frame(this.center, this.zoom, this.size);
-
-  final WebPlace center;
-  final int zoom;
-  final Size size;
-  bool get baidu => center.source == Provider.baidu;
-  double get eccentricity => baidu ? .0818191908 : 0;
-  double get limit => baidu ? 74 : 85;
-  double get radius =>
-      baidu ? 6378137.0 / (1 << (18 - zoom)) : (256 << zoom) / (2 * math.pi);
-
-  double _correction(double phi) {
-    final e = eccentricity;
-    final s = e * math.sin(phi);
-    return e / 2 * math.log((1 - s) / (1 + s));
-  }
-
-  double _north(double lat) {
-    final phi = lat.clamp(-limit, limit) * _radians;
-    return math.log(math.tan(math.pi / 4 + phi / 2)) + _correction(phi);
-  }
-
-  Offset delta(WebPlace p) => Offset(
-    (p.lng - center.lng) * _radians * radius,
-    (_north(center.lat) - _north(p.lat)) * radius,
-  );
-
-  WebPlace point(Offset delta) {
-    final lng = center.lng + delta.dx / (radius * _radians);
-    final north = _north(center.lat) - delta.dy / radius;
-    double phi = 0;
-    for (var i = 0; i < (baidu ? 6 : 1); i++) {
-      phi = 2 * math.atan(math.exp(north - _correction(phi))) - math.pi / 2;
-    }
-    return WebPlace(
-      center.source,
-      '地图选点',
-      '',
-      lng.clamp(-180.0, 180.0),
-      (phi / _radians).clamp(-limit, limit),
-    );
-  }
-}
-
 class OnlineMapState extends State<OnlineMap> with WidgetsBindingObserver {
-  late WebService _service = widget.service ?? WebService(widget.profile);
-  late WebPlace _center = widget.center;
-  late int _zoom = widget.initialZoom.clamp(_minZoom, _maxZoom);
-  Size _size = Size.zero;
-  Size _issuedSize = Size.zero;
-  ui.Image? _image;
-  _Frame? _shown;
-  String? _error;
-  int _generation = 0;
-  bool _busy = false, _paused = false, _moved = false;
-  Timer? _cooldown, _resize;
-  Offset? _start;
-  Offset _pan = Offset.zero;
-  double _scale = 1;
+  MapLibreMapController? _map;
+  VectorProjection get _projection => VectorProjection(widget.profile.source);
+  int _epoch = 0, _suspension = 0;
+  bool _ready = false,
+      _suspended = false,
+      _dirty = false,
+      _writing = false,
+      _error = false;
+  Brightness? _theme;
+  List<List<num>>? _drawn, _overview;
+  CameraUpdate? _pending;
+  Timer? _timeout;
+
+  bool _canRender(OnlineMap map) {
+    final source = map.profile.source;
+    return map.profile.enabled.contains('map') &&
+        map.center.source == source &&
+        (map.position == null || map.position!.source == source) &&
+        (map.marker == null || map.marker!.source == source);
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _reset();
+  }
+
+  @override
+  void dispose() {
+    _epoch++;
+    _timeout?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  void _reset() {
+    final epoch = ++_epoch;
+    _ready = false;
+    _writing = false;
+    _error = false;
+    _drawn = null;
+    _map = null;
+    _timeout?.cancel();
+    if (!_canRender(widget)) return;
+    _timeout = Timer(const Duration(seconds: 18), () {
+      if (mounted && epoch == _epoch && !_ready && !_suspended) {
+        setState(() => _error = true);
+      }
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final current = Theme.of(context).brightness;
+    if (_theme != null && current != _theme) _reset();
+    _theme = current;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _suspended = true;
+      _suspension++;
+    } else if (state == AppLifecycleState.resumed && _suspended) {
+      // Flutter postpones the guide rebuild while frames are suspended.
+      // Wait for that rebuild so the first camera update uses the newest fix.
+      final token = ++_suspension;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || token != _suspension) return;
+        _suspended = false;
+        if (!_ready) {
+          setState(_reset);
+        } else {
+          _update();
+          if (_pending case final request?) {
+            _camera(request);
+          } else if (widget.follow && widget.position != null) {
+            recenter(widget.center);
+          }
+        }
+      });
+      WidgetsBinding.instance.scheduleFrame();
+    }
   }
 
   @override
   void didUpdateWidget(OnlineMap oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final changed =
-        widget.service != oldWidget.service ||
-        widget.profile.source != oldWidget.profile.source ||
-        widget.profile.apiKey != oldWidget.profile.apiKey ||
-        widget.profile.enabled.contains('map') !=
-            oldWidget.profile.enabled.contains('map');
-    if (changed) {
-      _stop();
-      _busy = false;
-      _service = widget.service ?? WebService(widget.profile);
+    if (_canRender(oldWidget) != _canRender(widget) ||
+        oldWidget.profile != widget.profile ||
+        oldWidget.media != widget.media) {
+      _pending = null;
+      _overview = null;
+      _reset();
+      return;
     }
-    final reset =
-        changed ||
-        oldWidget.path != widget.path ||
-        widget.initialZoom != oldWidget.initialZoom;
-    if (reset || !_same(oldWidget.marker, widget.marker)) {
-      if (reset) {
-        _clear();
-        _center = widget.center;
-        _zoom = widget.initialZoom.clamp(_minZoom, _maxZoom);
+    if (!_canRender(widget)) return;
+    if (oldWidget.path != widget.path) {
+      if (widget.preview) {
+        if (widget.path.length > 1) {
+          fitPath(widget.path);
+        } else {
+          recenter(widget.center, zoom: widget.initialZoom);
+        }
+      } else if (_overview != null) {
+        fitPath(widget.path);
       }
-      // A point selection may cause the bottom sheet to resize this view.
-      // Request once after layout, preserving the user's pan and zoom.
-      _stop();
-      _moved = false;
-      final stamp = _generation;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (stamp == _generation) _load();
-      });
-    } else if (!widget.follow ||
-        (oldWidget.position != null && widget.position == null)) {
-      // Losing a GPS fix must not pan back to the initial search location.
-      _moved = false;
-    } else if (!oldWidget.follow && widget.position != null) {
-      if (!_same(_center, widget.center)) recenter(widget.center);
-    } else if (!_same(widget.center, oldWidget.center)) {
-      _moved = true;
-      _track();
+    }
+    if (widget.position != null &&
+        widget.follow &&
+        (!oldWidget.follow ||
+            oldWidget.position == null ||
+            oldWidget.center.lat != widget.center.lat ||
+            oldWidget.center.lng != widget.center.lng)) {
+      recenter(widget.center);
+    }
+    if (widget.marker != oldWidget.marker ||
+        widget.path != oldWidget.path ||
+        widget.position != oldWidget.position ||
+        widget.bearing != oldWidget.bearing) {
+      _update();
     }
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      if (!_paused) return;
-      _paused = false;
-      if (_error != null) return;
-      if (_shown == null || _busy) {
-        _load();
-      } else {
-        _track();
-      }
-    } else if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.detached) {
-      _paused = true;
-      _stop();
-    }
-  }
-
-  void _stop() {
-    _generation++;
-    if (_busy) _service.cancel();
-    _cooldown?.cancel();
-    _resize?.cancel();
-  }
-
-  void _clear() {
-    _image?.dispose();
-    _image = null;
-    _shown = null;
-    _resetGesture();
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _stop();
-    _clear();
-    super.dispose();
-  }
-
-  /// Explicit user action. Position updates from the parent use [_track].
   void recenter(WebPlace center, {int? zoom}) {
-    if (center.source != widget.profile.source) return;
-    _moved = false;
-    _resetGesture();
-    _center = center;
-    _zoom = (zoom ?? _zoom).clamp(_minZoom, _maxZoom);
-    _load();
+    _overview = null;
+    final target = _projection.point(center);
+    _camera(
+      zoom == null
+          ? CameraUpdate.newLatLng(target)
+          : CameraUpdate.newLatLngZoom(target, zoom.toDouble()),
+    );
   }
 
-  /// Find the largest integer zoom with space around all vertices.
   void fitPath(List<List<num>> path) {
-    if (_size.isEmpty || path.isEmpty) return;
-    final frame = _Frame(_center, _maxZoom, _size);
-    Rect? bounds;
-    for (final point in path) {
-      if (point.length != 2 || !point.every((v) => v.isFinite)) return;
-      final p = frame.delta(
-        WebPlace(
-          _center.source,
-          '',
-          '',
-          point.first.toDouble(),
-          point.last.toDouble(),
-        ),
-      );
-      final rect = Rect.fromPoints(p, p);
-      bounds = bounds?.expandToInclude(rect) ?? rect;
-    }
-    if (bounds == null) return;
-    var zoom = _maxZoom;
-    // Account for the floating search bar when computing overview margins.
-    final inset = widget.controlsTop.clamp(0.0, _size.height * .3);
-    var factor = math.max(
-      bounds.width / _size.width,
-      bounds.height / (_size.height - 2 * inset),
+    if (path.length < 2) return;
+    _overview = path;
+    _camera(
+      CameraUpdate.newLatLngBounds(
+        _projection.bounds(path),
+        left: 26,
+        right: 42,
+        top: widget.controlsTop + 16,
+        bottom: 32,
+      ),
     );
-    while (factor > .75 && zoom > _minZoom) {
-      zoom--;
-      factor /= 2;
-    }
-    recenter(frame.point(bounds.center), zoom: zoom);
   }
 
-  // Move the local marker every fix, but spend quota on a new image only
-  // when the center has moved appreciably and the cooldown has elapsed.
-  void _track() {
-    if (!mounted ||
-        !_moved ||
-        !widget.follow ||
-        _paused ||
-        _busy ||
-        _start != null ||
-        _error != null ||
-        _size.isEmpty ||
-        (_cooldown?.isActive ?? false) ||
-        widget.center.source != _center.source) {
+  void _camera(CameraUpdate request) {
+    if (!_ready || _suspended) {
+      _pending = request;
       return;
     }
-    final movement = _Frame(_center, _zoom, _size).delta(widget.center);
-    if (movement.distance < math.max(10.0, _size.shortestSide * .1)) return;
-    recenter(widget.center);
+    _pending = null;
+    // Gesture interruption of a camera move is expected.
+    _map
+        ?.animateCamera(request, duration: const Duration(milliseconds: 430))
+        .ignore();
   }
 
-  Future<void> _load() async {
-    if (!mounted || _paused || _size.isEmpty) return;
-    _stop();
-    final stamp = _generation;
-    final frame = _Frame(_center, _zoom, _size);
-    _issuedSize = _size;
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    _cooldown = Timer(const Duration(seconds: 6), () {
-      _track();
-      _refreshSize();
-    });
+  Future<void> _configure(int epoch) async {
+    final c = _map;
+    if (c == null || epoch != _epoch || !mounted) return;
+    _ready = false;
+    _drawn = null;
     try {
-      if (!widget.profile.enabled.contains('map')) {
-        throw const ServiceError('permission');
+      for (final name in ['journey', 'destination', 'vehicle']) {
+        await c.addGeoJsonSource(name, VectorProjection.empty);
       }
-      if (_service.source != widget.profile.source ||
-          _service.config.apiKey != widget.profile.apiKey ||
-          _center.source != _service.source ||
-          (widget.marker != null && widget.marker!.source != _service.source)) {
-        throw const ServiceError('mismatch');
+      for (final outer in [true, false]) {
+        await c.addLineLayer(
+          'journey',
+          outer ? 'route-outline' : 'route',
+          LineLayerProperties(
+            lineColor: outer
+                ? (_theme == Brightness.dark ? '#16273a' : '#ffffff')
+                : '#146AE7',
+            lineWidth: outer ? 9.0 : 5.5,
+            lineCap: 'round',
+            lineJoin: 'round',
+          ),
+          enableInteraction: false,
+        );
       }
-      final bytes = await _service.frame(
-        frame.center,
-        zoom: frame.zoom,
-        width: frame.size.width.toInt(),
-        height: frame.size.height.toInt(),
-        path: widget.path,
-        marker: widget.marker,
+      await c.addCircleLayer(
+        'destination',
+        'finish',
+        const CircleLayerProperties(
+          circleRadius: 8.0,
+          circleColor: '#E34832',
+          circleStrokeWidth: 3.0,
+          circleStrokeColor: '#ffffff',
+        ),
+        enableInteraction: false,
       );
-      if (stamp != _generation) return;
-      final codec = await ui.instantiateImageCodec(
-        bytes,
-        targetWidth: frame.size.width.toInt(),
-        allowUpscaling: false,
-      );
-      late final ui.Image image;
-      try {
-        image = (await codec.getNextFrame()).image;
-      } finally {
-        codec.dispose();
+      if (widget.media case final media?) {
+        final sprite = await media.vehicleSprite();
+        if (!mounted || epoch != _epoch) return;
+        await c.addImage('car', sprite, false, 2);
+        await c.addSymbolLayer(
+          'vehicle',
+          'my-car',
+          const SymbolLayerProperties(
+            iconImage: 'car',
+            iconRotate: ['get', 'heading'],
+            iconAllowOverlap: true,
+            iconIgnorePlacement: true,
+            iconRotationAlignment: 'map',
+          ),
+          enableInteraction: false,
+        );
+      } else {
+        await c.addCircleLayer(
+          'vehicle',
+          'my-location',
+          const CircleLayerProperties(
+            circleRadius: 8.0,
+            circleColor: '#008cff',
+            circleStrokeWidth: 3.0,
+            circleStrokeColor: '#ffffff',
+          ),
+          enableInteraction: false,
+        );
       }
-      if (stamp != _generation) {
-        image.dispose();
-        return;
-      }
+      if (!mounted || epoch != _epoch) return;
+      _timeout?.cancel();
       setState(() {
-        _clear();
-        _image = image;
-        _shown = frame;
-        _busy = false;
+        _ready = true;
+        _error = false;
       });
-      _refreshSize();
-    } catch (error) {
-      if (stamp != _generation) return;
-      setState(() {
-        _clear();
-        _error = error is ServiceError ? error.toString() : '无法显示地图';
-        _busy = false;
-      });
-    }
-  }
-
-  void _resizeTo(Size view) {
-    if (view.isEmpty) return;
-    final scale = math.min(
-      1024 / view.longestSide,
-      math.max(1.0, 128 / view.shortestSide),
-    );
-    final size = Size(
-      (view.width * scale).roundToDouble().clamp(128.0, 1024.0),
-      (view.height * scale).roundToDouble().clamp(128.0, 1024.0),
-    );
-    if (_size == size) return;
-    final first = _size.isEmpty;
-    _size = size;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _size != size) return;
-      _resize?.cancel();
-      if (_issuedSize == size) return;
-      // A parent may already have fitted the route in a post-frame callback.
-      if (first && !_busy && _error == null) {
-        _load();
-      } else if (!first && _error == null) {
-        _resize = Timer(const Duration(milliseconds: 180), _refreshSize);
+      _update();
+      if (widget.preview && widget.path.length > 1) {
+        fitPath(widget.path);
+      } else if (_pending case final request?) {
+        _camera(request);
+      } else if (_overview case final path?) {
+        fitPath(path);
       }
-    });
+    } catch (_) {
+      if (mounted && epoch == _epoch) setState(() => _error = true);
+    }
   }
 
-  void _refreshSize() {
-    if (!mounted ||
-        _busy ||
-        _paused ||
-        _error != null ||
-        _start != null ||
-        (_resize?.isActive ?? false) ||
-        _issuedSize == _size) {
-      return;
-    }
-    // Changing guidance text may wrap a line and resize the map. Avoid
-    // turning a series of position updates into billable extra frames.
-    if (widget.media != null || widget.position != null) {
-      if (_cooldown?.isActive ?? false) return;
-      if (_issuedSize.width == _size.width &&
-          (_issuedSize.height - _size.height).abs() < 32) {
-        return;
+  Future<void> _update() async {
+    _dirty = true;
+    if (!_ready || _suspended || _writing) return;
+    _writing = true;
+    final epoch = _epoch;
+    final c = _map!;
+    try {
+      while (mounted && epoch == _epoch && _dirty && !_suspended) {
+        _dirty = false;
+        final path = widget.path;
+        if (!identical(_drawn, path)) {
+          await c.setGeoJsonSource('journey', _projection.line(path));
+          if (!mounted || epoch != _epoch) return;
+          _drawn = path;
+        }
+        await c.setGeoJsonSource(
+          'destination',
+          _projection.symbol(widget.marker),
+        );
+        if (!mounted || epoch != _epoch) return;
+        await c.setGeoJsonSource(
+          'vehicle',
+          _projection.symbol(widget.position, heading: widget.bearing),
+        );
       }
+    } catch (_) {
+      if (mounted && epoch == _epoch) setState(() => _error = true);
+    } finally {
+      if (epoch == _epoch) _writing = false;
     }
-    _load();
-  }
-
-  void _resetGesture() {
-    _start = null;
-    _pan = Offset.zero;
-    _scale = 1;
-  }
-
-  int get _previewZoom =>
-      (_zoom + (math.log(_scale) / math.ln2).round()).clamp(_minZoom, _maxZoom);
-
-  void _finishGesture(double px) {
-    if (_start == null || _shown == null) return;
-    final delta = _pan;
-    final zoom = _previewZoom;
-    setState(_resetGesture);
-    final drag = delta.distance > 5;
-    if (!drag && zoom == _zoom) return;
-    if (drag) widget.onPan?.call();
-    recenter(drag ? _shown!.point(-delta / px) : _center, zoom: zoom);
-  }
-
-  Widget _position(_Frame frame, Rect rect, double px) {
-    final p = widget.position;
-    if (p == null || p.source != frame.center.source) {
-      return const SizedBox.shrink();
-    }
-    final offset = rect.center + frame.delta(p) * px;
-    // Never pin an off-screen fix to the edge or cover the attribution row.
-    final margin = widget.media == null ? 12.0 : 36.0;
-    if (!rect.deflate(margin).contains(offset) ||
-        offset.dy > rect.bottom - 32 - margin) {
-      return const SizedBox.shrink();
-    }
-    return Positioned(
-      left: offset.dx,
-      top: offset.dy,
-      child: FractionalTranslation(
-        translation: const Offset(-.5, -.5),
-        child:
-            widget.media?.marker(widget.bearing) ??
-            Semantics(
-              label: '我的位置',
-              child: Container(
-                width: 19,
-                height: 19,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: const Color(0xff087dff),
-                  border: Border.all(width: 3, color: Colors.white),
-                  boxShadow: const [
-                    BoxShadow(color: Color(0x55004eae), blurRadius: 7),
-                  ],
-                ),
-              ),
-            ),
-      ),
-    );
-  }
-
-  Widget _scene(Size size, _Frame frame, ui.Image image) {
-    final fitted = applyBoxFit(BoxFit.contain, frame.size, size).destination;
-    final px = fitted.width / frame.size.width;
-    final bounds = Alignment.center.inscribe(fitted, Offset.zero & size);
-    // During a gesture, pull the whole image back just enough to preserve
-    // all four edges. A single new frame is requested on release.
-    final shrink = math.min(
-      _scale,
-      math.min(
-        size.width / (size.width + 2 * _pan.dx.abs()),
-        size.height / (size.height + 2 * _pan.dy.abs()),
-      ),
-    );
-    final rect = Rect.fromCenter(
-      center: bounds.center + _pan * shrink,
-      width: fitted.width * shrink,
-      height: fitted.height * shrink,
-    );
-    return Semantics(
-      label: '${widget.profile.source.label} · 地图 $_zoom 级',
-      container: true,
-      explicitChildNodes: true,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        dragStartBehavior: DragStartBehavior.down,
-        onLongPressStart: widget.onPick == null || _busy
-            ? null
-            : (d) {
-                if (bounds.contains(d.localPosition)) {
-                  widget.onPick!(
-                    frame.point((d.localPosition - bounds.center) / px),
-                  );
-                }
-              },
-        onScaleStart: _busy ? null : (d) => _start = d.localFocalPoint,
-        onScaleUpdate: _busy
-            ? null
-            : (d) {
-                if (_start == null) return;
-                setState(() {
-                  _pan = d.localFocalPoint - _start!;
-                  _scale = d.scale.clamp(.25, 4.0);
-                });
-              },
-        onScaleEnd: _busy ? null : (_) => _finishGesture(px),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            Positioned.fromRect(
-              rect: rect,
-              child: RawImage(image: image, fit: BoxFit.contain),
-            ),
-            _position(frame, rect, px * shrink),
-            if (_start != null)
-              const Center(
-                child: Icon(
-                  Icons.gps_fixed,
-                  size: 24,
-                  color: Color(0xff145658),
-                  shadows: [Shadow(color: Colors.white, blurRadius: 5)],
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _controls(Size size, double top) {
-    final compact = size.height - top < 150;
-    return Positioned(
-      right: 10,
-      top: top,
-      child: Material(
-        elevation: 2,
-        borderRadius: BorderRadius.circular(16),
-        child: Flex(
-          direction: compact ? Axis.horizontal : Axis.vertical,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final step in [1, -1])
-              IconButton(
-                tooltip: step > 0 ? '放大' : '缩小',
-                icon: Icon(step > 0 ? Icons.add : Icons.remove),
-                onPressed: _zoom + step < _minZoom || _zoom + step > _maxZoom
-                    ? null
-                    : () => recenter(_center, zoom: _zoom + step),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildMap(BuildContext context, BoxConstraints constraints) {
-    final width = constraints.hasBoundedWidth ? constraints.maxWidth : 360.0;
-    final height = constraints.hasBoundedHeight
-        ? constraints.maxHeight
-        : width * .7;
-    final size = Size(width, height);
-    final top = widget.controlsTop
-        .clamp(0.0, math.max(0.0, height - 98))
-        .toDouble();
-    _resizeTo(size);
-    final colors = Theme.of(context).colorScheme;
-    return SizedBox.fromSize(
-      size: size,
-      child: ColoredBox(
-        color: colors.surfaceContainerLow,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            if (_shown != null) ...[
-              _scene(size, _shown!, _image!),
-              if (width >= 108 && height >= 86) _controls(size, top),
-            ],
-            if (_start != null)
-              Positioned(
-                top: top,
-                left: 12,
-                child: Material(
-                  borderRadius: BorderRadius.circular(10),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
-                    ),
-                    child: Text('$_previewZoom 级'),
-                  ),
-                ),
-              ),
-            if (_error != null)
-              Padding(
-                padding: EdgeInsets.only(top: top),
-                child: Center(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      children: [
-                        Text(_error!, textAlign: TextAlign.center),
-                        TextButton.icon(
-                          onPressed: _load,
-                          icon: const Icon(Icons.refresh),
-                          label: const Text('重试'),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              )
-            else if (_busy && _shown != null)
-              const Positioned(
-                left: 0,
-                right: 0,
-                top: 0,
-                child: LinearProgressIndicator(),
-              )
-            else if (_shown == null)
-              const Center(
-                child: CircularProgressIndicator(semanticsLabel: '正在加载地图'),
-              ),
-          ],
-        ),
-      ),
-    );
   }
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(builder: _buildMap);
+  Widget build(BuildContext context) {
+    final epoch = _epoch;
+    if (!_canRender(widget)) {
+      return const Center(child: Text('请确认地图权限与数据来源'));
+    }
+    final initial = CameraPosition(
+      target: _projection.point(widget.center),
+      zoom: widget.initialZoom.toDouble(),
+    );
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        MapLibreMap(
+          key: ValueKey(epoch),
+          initialCameraPosition: initial,
+          styleString: _theme == Brightness.dark
+              ? VectorStyle.night
+              : VectorStyle.day,
+          minMaxZoomPreference: const MinMaxZoomPreference(4, 19),
+          rotateGesturesEnabled: false,
+          tiltGesturesEnabled: false,
+          compassEnabled: false,
+          myLocationEnabled: false,
+          annotationOrder: const [],
+          gestureRecognizers: widget.preview
+              ? null
+              : {
+                  Factory<OneSequenceGestureRecognizer>(
+                    EagerGestureRecognizer.new,
+                  ),
+                },
+          onMapCreated: (c) {
+            if (mounted && epoch == _epoch) _map = c;
+          },
+          onStyleLoadedCallback: () => _configure(epoch),
+          onCameraMoveStarted: (reason) {
+            if (mounted &&
+                epoch == _epoch &&
+                reason == CameraMoveReason.gesture) {
+              _overview = null;
+              widget.onPan?.call();
+            }
+          },
+          onMapLongClick: (_, p) {
+            if (mounted && epoch == _epoch) {
+              widget.onPick?.call(_projection.pick(p));
+            }
+          },
+        ),
+        if (!widget.preview)
+          Positioned(
+            top: widget.controlsTop,
+            right: 10,
+            child: Material(
+              elevation: 3,
+              borderRadius: BorderRadius.circular(16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: '放大',
+                    onPressed: () => _camera(CameraUpdate.zoomIn()),
+                    icon: const Icon(Icons.add),
+                  ),
+                  IconButton(
+                    tooltip: '缩小',
+                    onPressed: () => _camera(CameraUpdate.zoomOut()),
+                    icon: const Icon(Icons.remove),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (_error)
+          Center(
+            child: Material(
+              borderRadius: BorderRadius.circular(14),
+              child: TextButton.icon(
+                icon: const Icon(Icons.refresh),
+                label: const Text('矢量地图加载失败，重试'),
+                onPressed: () => setState(_reset),
+              ),
+            ),
+          ),
+        Positioned(
+          left: 5,
+          bottom: 3,
+          right: 56,
+          child: Align(
+            alignment: Alignment.bottomLeft,
+            child: Material(
+              color: const Color(0xddffffff),
+              borderRadius: BorderRadius.circular(5),
+              child: InkWell(
+                onTap: () => openLink(context, 'https://openfreemap.org/'),
+                child: const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 3, horizontal: 5),
+                  child: Text(
+                    'OpenFreeMap · © OpenMapTiles · © OpenStreetMap',
+                    style: TextStyle(color: Color(0xff354753), fontSize: 10),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 }

@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
-import 'dart:ui' as ui;
 
 import 'package:http/http.dart' as http;
 
@@ -94,7 +93,7 @@ class Profile {
         key is! String ||
         !validKey(key) ||
         enabled is! List ||
-        !enabled.every(const {'map', 'search', 'plan'}.contains)) {
+        !enabled.every(const {'map', 'locate', 'search', 'plan'}.contains)) {
       throw const FormatException('请重新配置地图服务密钥');
     }
     return Profile(provider, key, enabled.cast<String>().toSet());
@@ -107,14 +106,11 @@ class WebPlace {
   final String name, address;
   final double lng, lat;
 
-  String _coordinates(Provider expected, {bool driving = false}) {
+  String _drivingCoordinates(Provider expected) {
     if (source != expected) throw const ServiceError('mismatch');
     if (!_validPair([lng, lat])) throw const ServiceError('invalid');
-    // Only the Baidu driving request uses lat,lng. Both providers return
-    // polylines and accept static map overlays in lng,lat order.
-    return _formatPair(
-      driving && source == Provider.baidu ? [lat, lng] : [lng, lat],
-    );
+    // Baidu accepts lat,lng for driving requests. Both return lng,lat paths.
+    return _formatPair(source == Provider.baidu ? [lat, lng] : [lng, lat]);
   }
 }
 
@@ -124,19 +120,22 @@ class WebRoute {
       seconds = (row['seconds'] as num).round(),
       tolls = row['tolls'],
       steps = (row['steps'] as List).cast<String>().toList(),
-      points = (row['points'] as List)
-          .map((p) => (p as List).cast<num>().toList())
-          .toList();
+      geometry = legs.isNotEmpty
+          ? List.unmodifiable(legs.expand((leg) => leg.points))
+          : List.unmodifiable(
+              (row['points'] as List? ?? const []).map(
+                (p) => (p as List).cast<num>(),
+              ),
+            );
   final Provider source;
   final int meters, seconds;
   final num? tolls;
   final List<String> steps;
-  final List<List<num>> points;
+  // Map rendering reuses the full tracking vertices, with one stable flat list.
+  final List<List<num>> geometry;
+  List<List<num>> get points => geometry;
   // Only full, per-step geometry is suitable for live progress and speech.
   final List<RouteLeg> legs;
-  late final List<List<num>> geometry = legs
-      .expand((leg) => leg.points)
-      .toList();
   late final bool navigable =
       meters > 0 &&
       seconds > 0 &&
@@ -147,8 +146,7 @@ class WebRoute {
 enum _Endpoint {
   search('/v3/place/text', '/place/v2/search'),
   route('/v5/direction/driving', '/directionlite/v1/driving'),
-  convert('/v3/assistant/coordinate/convert', '/geoconv/v2/'),
-  map('/v3/staticmap', '/staticimage/v2');
+  convert('/v3/assistant/coordinate/convert', '/geoconv/v2/');
 
   const _Endpoint(this.amap, this.baidu);
   final String amap, baidu;
@@ -200,8 +198,8 @@ class WebService {
             _ => 'unavailable',
           });
         }
-        final limit = endpoint == _Endpoint.map
-            ? 2 * 1024 * 1024
+        final limit = endpoint == _Endpoint.convert
+            ? 64 * 1024
             : 4 * 1024 * 1024;
         final bytes = BytesBuilder(copy: false);
         await for (final chunk in response.stream) {
@@ -252,8 +250,8 @@ class WebService {
   }
 
   Future<List<WebRoute>> plan(WebPlace from, WebPlace to) async {
-    final origin = from._coordinates(source, driving: true);
-    final destination = to._coordinates(source, driving: true);
+    final origin = from._drivingCoordinates(source);
+    final destination = to._drivingCoordinates(source);
     if (origin == destination) throw const ServiceError('invalid');
     final bytes = await _request(_Endpoint.route, {
       'origin': origin,
@@ -271,24 +269,6 @@ class WebService {
     final result = data[_amap ? 'route' : 'result'];
     if (result is! Json) throw const ServiceError('unavailable');
     return _routes(source, result[_amap ? 'paths' : 'routes']);
-  }
-
-  Future<Uint8List> map(
-    WebPlace point, {
-    WebRoute? route,
-    int zoom = 15,
-  }) async {
-    if (route != null && route.source != source) {
-      throw const ServiceError('mismatch');
-    }
-    final center = point._coordinates(source);
-    final bytes = await _request(
-      _Endpoint.map,
-      _mapParams(source, center, zoom, route?.points),
-    );
-    if (_image(bytes)) return bytes;
-    _decode(bytes, source, _Endpoint.map);
-    throw const ServiceError('unavailable');
   }
 
   /// Convert a system WGS-84 fix using only the selected platform's service.
@@ -316,55 +296,16 @@ class WebService {
     return WebPlace(source, '我的位置', '', pair.first, pair.last);
   }
 
-  /// One complete, attributed provider image. Never request a tile grid.
-  Future<Uint8List> frame(
-    WebPlace center, {
-    required int zoom,
-    required int width,
-    required int height,
-    List<List<num>> path = const [],
-    WebPlace? marker,
-  }) async {
-    if (zoom < 4 ||
-        zoom > 17 ||
-        width < 1 ||
-        width > 1024 ||
-        height < 1 ||
-        height > 1024) {
-      throw const ServiceError('invalid');
-    }
-    final line = _visiblePath(center, path, zoom, width, height);
-    final point = marker?._coordinates(source);
-    final params = <String, String>{
-      if (_amap)
-        'size': '$width*$height'
-      else ...{
-        'width': '$width',
-        'height': '$height',
-        'coordtype': 'bd09ll',
-      },
-      _amap ? 'location' : 'center': center._coordinates(source),
-      'zoom': '$zoom',
-      if (point != null) 'markers': _amap ? 'mid,0xE45238,B:$point' : point,
-      if (line != null) ...{
-        'paths': _amap ? '6,0x1366E9,1,,:$line' : line,
-        if (!_amap) 'pathStyles': '0x1366E9,6,1',
-      },
-    };
-    final bytes = await _request(_Endpoint.map, params);
-    if (_image(bytes)) return bytes;
-    _decode(bytes, source, _Endpoint.map);
-    throw const ServiceError('unavailable');
-  }
-
   // Probe public landmarks only. Never send device location or an old query.
   WebPlace get sample => source == Provider.amap
       ? WebPlace(source, '北京站', '北京', 116.427287, 39.904983)
       : WebPlace(source, '北京站', '北京', 116.433692, 39.911101);
   Future<void> probe(String feature) async {
     switch (feature) {
-      case 'map':
-        await _verifyMap(await map(sample));
+      case 'locate':
+        // A fixed WGS-84 point at Beijing Railway Station. This check neither
+        // requests location permission nor sends a previous device fix.
+        await locate(116.421, 39.9023);
       case 'search':
         await search('北京', '北京站');
       case 'plan':

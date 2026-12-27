@@ -95,6 +95,71 @@ class MediaPrefs extends ChangeNotifier {
   bool hasClip(String event) => _saved.clips.containsKey(event);
   Widget marker(double heading) => _saved.marker(heading);
 
+  /// One transparent sprite per map style. MapLibre rotates it on the GPU.
+  Future<Uint8List> vehicleSprite() async {
+    final side = [72, 92, 112][_saved.size];
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    final size = Size.square(side.toDouble());
+    var custom = false;
+    if (_saved.style == _Style.custom && _saved.image != null) {
+      try {
+        final codec = await ui.instantiateImageCodec(
+          _saved.image!,
+          targetWidth: side,
+        );
+        try {
+          final image = (await codec.getNextFrame()).image;
+          canvas.drawImageRect(
+            image,
+            Rect.fromLTWH(
+              0,
+              0,
+              image.width.toDouble(),
+              image.height.toDouble(),
+            ),
+            Offset.zero & size,
+            Paint()..filterQuality = FilterQuality.high,
+          );
+          image.dispose();
+          custom = true;
+        } finally {
+          codec.dispose();
+        }
+      } catch (_) {
+        // Keep the built-in marker available for damaged imports.
+      }
+    }
+    if (!custom) {
+      canvas.save();
+      _MarkerPainter(_saved.style == _Style.car).paint(canvas, size);
+      canvas.restore();
+    }
+    if (_saved.indicator) {
+      final x = side / 2;
+      final arrow = Path()
+        ..moveTo(x - 9, 11)
+        ..lineTo(x, 3)
+        ..lineTo(x + 9, 11);
+      canvas.drawPath(
+        arrow,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 6
+          ..color = const Color(0xff00745c),
+      );
+    }
+    final picture = recorder.endRecording();
+    final image = await picture.toImage(side, side);
+    picture.dispose();
+    try {
+      return (await image.toByteData(format: ui.ImageByteFormat.png))!.buffer
+          .asUint8List();
+    } finally {
+      image.dispose();
+    }
+  }
+
   Future<void> load() async {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'unavailable') _setAvailable(false);

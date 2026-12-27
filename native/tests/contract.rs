@@ -188,10 +188,10 @@ fn policy_rejects_invalid_files_and_unverified_capabilities() {
     assert_eq!(call(audio.clone())["valid"], true);
     audio["durationMs"] = json!(5001);
     assert!(call(audio)["error"].is_string());
-    let full = json!(["map", "search", "plan", "navigation", "unknown"]);
+    let full = json!(["map", "locate", "search", "plan", "navigation", "unknown"]);
     let enabled = call(json!({"op":"capabilities","installed":full,"licensed":full,
-        "verified":["map","plan","unknown"],"permitted":full}));
-    assert_eq!(enabled["enabled"], json!(["map", "plan"]));
+        "verified":["map","locate","plan","unknown"],"permitted":full}));
+    assert_eq!(enabled["enabled"], json!(["map", "locate", "plan"]));
 }
 
 #[test]

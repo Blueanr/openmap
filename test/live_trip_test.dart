@@ -14,6 +14,20 @@ class _Gps extends DeviceLocation {
   final events = StreamController<GpsFix>.broadcast(sync: true);
   bool awake = false;
   int starts = 0;
+  Completer<bool>? pending;
+  bool grant = true;
+  final requests = <bool>[];
+  final summaries = <String>[];
+
+  @override
+  Future<bool> background(bool enabled) async {
+    requests.add(enabled);
+    if (!enabled) return false;
+    return await pending?.future ?? grant;
+  }
+
+  @override
+  Future<void> summary(String text) async => summaries.add(text);
 
   @override
   Stream<GpsFix> watch() {
@@ -61,7 +75,7 @@ class _Replay {
   late final profile = Profile(source, 'fixture-web-key', {'map', 'plan'});
   WebService client() => WebService(profile, client: () => MockClient(reply));
 
-  Future<void> init(bool manual) async {
+  Future<void> init(bool manual, bool background) async {
     final planner = client();
     final origin = WebPlace(source, '起点', '', 113, 30);
     final to = WebPlace(source, '终点', '', 113 + width / 100000, 29.9991);
@@ -74,6 +88,7 @@ class _Replay {
       route: initial,
       media: audio,
       manualStart: manual,
+      allowBackground: background,
     );
     epoch = DateTime.now().toUtc().subtract(const Duration(seconds: 6));
     trip.start();
@@ -172,10 +187,11 @@ void _replay(
   Provider source = Provider.amap,
   int width = 120,
   bool manual = false,
+  bool background = false,
 }) {
   testWidgets(name, (tester) async {
     final r = _Replay(tester, source, width);
-    await r.init(manual);
+    await r.init(manual, background);
     try {
       await test(r);
     } finally {
@@ -188,6 +204,59 @@ void _replay(
 }
 
 void main() {
+  _replay('only promote after an accurate fix and end from notification', (
+    r,
+  ) async {
+    expect(r.gps.requests, isEmpty);
+    await r.sample(0, 0, accuracy: 110);
+    expect(r.gps.requests, isEmpty);
+    await r.sample(1, 0);
+    expect(r.trip.backgroundActive, isTrue);
+    expect(r.gps.summaries.single, contains('右转进入示例路'));
+    await r.sample(2, 20);
+    expect(r.gps.requests, [true]);
+    await r.sample(3, 30, accuracy: 100);
+    expect(r.gps.summaries.last, contains('定位信号弱'));
+    r.gps.events.addError(const LocationFailure('ended'));
+    await r.tester.pump();
+    expect(r.trip.state, TripState.ended);
+    expect(
+      r.gps.awake || r.trip.position.running || r.trip.backgroundActive,
+      isFalse,
+    );
+    expect(r.gps.requests, [true, false]);
+    r.trip.start();
+    expect(r.gps.starts, 1);
+    r.trip.dispose();
+  }, background: true);
+
+  _replay(
+    'permission refusal keeps foreground guidance without repeated prompts',
+    (r) async {
+      r.gps.grant = false;
+      await r.sample(0, 0);
+      await r.sample(1, 10);
+      expect(r.trip.state, TripState.guiding);
+      expect(r.trip.backgroundMode, BackgroundMode.denied);
+      expect(r.gps.requests, [true]);
+      expect(r.gps.summaries, isEmpty);
+    },
+    background: true,
+  );
+
+  _replay('late permission response cannot revive a paused trip', (r) async {
+    r.gps.pending = Completer<bool>();
+    await r.sample(0, 0);
+    expect(r.trip.backgroundMode, BackgroundMode.requesting);
+    r.trip.pause();
+    r.gps.pending!.complete(true);
+    await r.tester.pump();
+    expect(r.trip.state, TripState.paused);
+    expect(r.trip.backgroundActive, isFalse);
+    expect(r.gps.requests, [true, false]);
+    expect(r.gps.summaries, isEmpty);
+  }, background: true);
+
   for (final provider in Provider.values) {
     _replay(
       '$provider uses converted fixes, speaks once per turn and stops at arrival',
@@ -221,6 +290,7 @@ void main() {
         expect(r.trip.state, TripState.guiding);
         await r.sample(6, 120, y: -90);
         expect(r.trip.state, TripState.arrived);
+        expect(r.gps.requests, isEmpty);
         expect(r.trip.remaining, 0);
         expect(r.trip.seconds, 0);
         expect(r.trip.active, isFalse);

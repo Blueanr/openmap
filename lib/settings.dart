@@ -8,8 +8,13 @@ import 'personalization.dart';
 import 'web_service.dart';
 
 const guide = 'https://github.com/Blueanr/openmap/blob/main/docs/web-keys.md';
-const _version = '0.3.0';
-const functions = {'map': '静态地图', 'search': '地点搜索', 'plan': '驾车路线'};
+const _version = '0.4.0';
+const functions = {'locate': '坐标转换', 'search': '地点搜索', 'plan': '驾车路线'};
+const _features = {'map': '矢量地图', ...functions};
+const _vectorNotice =
+    '矢量地图使用 OpenStreetMap（OSM）数据。启用后，手机向 OpenFreeMap 请求当前视口的地图瓦片和字形。'
+    '这些请求会透露浏览区域，不包含高德或百度密钥。';
+const _locationNotice = '普通定位仅在前台进行。后台导航需每次出发时单独同意，锁屏或切到后台后仍会使用位置，直到本次导航结束。';
 
 extension on Provider {
   String get keyName => this == Provider.amap ? 'Web 服务 Key' : '服务端 AK';
@@ -85,7 +90,11 @@ class SettingsPage extends StatelessWidget {
                       title: const Text('数据与权限'),
                       content: const SingleChildScrollView(
                         child: Text(
-                          '模拟导航使用虚构道路，无需联网和定位。车标与录音只在本机处理，语音使用设备离线中文音色。\n\n检测和查询时，手机会通过 HTTPS 将所选平台的密钥、城市、关键词或坐标直接发送给该平台。启动定位或导航后，手机将向该平台持续发送 GPS 坐标进行转换和地图更新，偏航时重新算路。切后台会暂停，不申请后台定位。请先了解数据用途、费用与授权要求。\n\n密钥通过本机安全存储保存。本应用不保存搜索记录、路线或轨迹。可在地图服务页删除本机密钥并撤回同意，如需作废密钥请前往平台控制台。',
+                          '模拟导航使用虚构道路，无需联网和定位。车标与录音仅在本机处理，语音使用设备离线中文音色。\n\n'
+                          '$_vectorNotice\n\n'
+                          '检测和查询时，手机通过 HTTPS 将密钥、城市、关键词或坐标直接发送给所选平台。开启定位或导航后，手机会持续发送 GPS 坐标进行转换，偏航时重新算路。请求可能消耗配额或产生费用。\n\n'
+                          '$_locationNotice\n\n'
+                          '应用将密钥存入本机安全存储，不保存搜索记录、路线或轨迹。可在地图服务页删除本机密钥并撤回同意。要作废密钥，请前往对应平台控制台。',
                         ),
                       ),
                       actions: [
@@ -202,7 +211,9 @@ class ServicesPage extends StatelessWidget {
           ),
           const SectionTitle('添加地图服务'),
           if (Preferences.allowWeb)
-            const Text('使用自己的密钥直连平台，查看地图、搜索和规划路线。前台导航还需要精确定位、坐标转换权限和完整路线。')
+            const Text(
+              '使用自己的密钥直连高德或百度。OpenFreeMap 提供矢量地图。导航需要精确定位、坐标转换和完整的驾车路线。',
+            )
           else
             const Text('当前为独立演示包，未启用 Web 服务。'),
           if (prefs.legacyRemoved)
@@ -230,6 +241,7 @@ class ServicesPage extends StatelessWidget {
 
   Widget _provider(BuildContext context, Provider source, Profile? profile) {
     final active = profile != null && prefs.current == profile;
+    final pending = prefs.needsVectorConsent(source);
     return Panel(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: Column(
@@ -242,7 +254,7 @@ class ServicesPage extends StatelessWidget {
             subtitle: Text(
               profile == null
                   ? '${source.keyName} · ${source.crs}'
-                  : '${source.keyName} ${profile.maskedKey}\n${profile.enabled.map((key) => functions[key]).join('、')}',
+                  : '${source.keyName} ${profile.maskedKey}\n${pending ? '矢量地图待重新确认' : profile.enabled.map((key) => _features[key]).join('、')}',
             ),
             trailing: active
                 ? Icon(
@@ -250,7 +262,7 @@ class ServicesPage extends StatelessWidget {
                     color: Theme.of(context).colorScheme.primary,
                   )
                 : const Icon(Icons.chevron_right),
-            onTap: () => profile != null
+            onTap: () => profile != null && !pending
                 ? choose(context, profile)
                 : configure(context, source),
           ),
@@ -268,7 +280,13 @@ class ServicesPage extends StatelessWidget {
               if (Preferences.allowWeb)
                 TextButton(
                   onPressed: () => configure(context, source),
-                  child: Text(profile == null ? '添加' : '编辑与重检'),
+                  child: Text(
+                    profile == null
+                        ? '添加'
+                        : pending
+                        ? '重新确认'
+                        : '编辑与重检',
+                  ),
                 ),
               if (profile != null)
                 IconButton(
@@ -423,12 +441,13 @@ class _ConnectState extends State<_ConnectPage> {
       busy = false;
       api = null;
       if (usable.isNotEmpty) {
-        tested = Profile(widget.source, apiKey, usable);
+        tested = Profile(widget.source, apiKey, {'map', ...usable});
       }
     });
   }
 
   Future<void> save() async {
+    if (!consent || busy || tested == null) return;
     final next = tested!;
     if (widget.prefs.started &&
         !await confirm(
@@ -442,7 +461,7 @@ class _ConnectState extends State<_ConnectPage> {
     if (!mounted) return;
     setState(() => busy = true);
     try {
-      await widget.prefs.save(next);
+      await widget.prefs.save(next, vectorConsent: consent);
       if (mounted) Navigator.popUntil(context, (r) => r.isFirst);
     } catch (_) {
       if (mounted) {
@@ -484,6 +503,8 @@ class _ConnectState extends State<_ConnectPage> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (saved case final current?) ...[
+                if (widget.prefs.needsVectorConsent(widget.source))
+                  const Text('已保留旧版密钥。新增矢量地图数据源，请阅读下方说明，确认后重新检测。'),
                 Text('已保存 ${current.maskedKey}，留空可重新检测，填写新密钥可替换。'),
                 const SizedBox(height: 12),
               ],
@@ -506,8 +527,12 @@ class _ConnectState extends State<_ConnectPage> {
               ),
               const SizedBox(height: 12),
               Text(
-                '手机通过 HTTPS 直连${widget.source.label}，发送密钥和查询所需的城市、关键词或坐标。检测及地图初始视图使用北京公开地标，不读取设备位置。使用实时定位时另行授权。',
+                '手机通过 HTTPS 直连${widget.source.label}，发送密钥和查询所需的城市、关键词或坐标。检测使用北京公开样例，不读取设备位置。',
               ),
+              const SizedBox(height: 8),
+              const Text(_vectorNotice),
+              const SizedBox(height: 8),
+              const Text(_locationNotice),
               const SizedBox(height: 8),
               const Text(
                 '启用后密钥存入本机安全存储。设备被控制时仍可能泄露。切换网络可能改变出口 IP，导致白名单校验失败。需要额外签名的密钥无法使用。',
@@ -517,7 +542,7 @@ class _ConnectState extends State<_ConnectPage> {
                 controlAffinity: ListTileControlAffinity.leading,
                 value: consent,
                 title: const Text(
-                  '已确认平台授权并同意直连。检测会调用三个接口，可能消耗配额或产生费用。',
+                  '已确认平台授权，同意直连所选平台并使用 OpenFreeMap。检测会调用三个接口，可能消耗配额或产生费用。',
                   style: TextStyle(fontSize: 14),
                 ),
                 onChanged: busy
@@ -564,6 +589,10 @@ class _ConnectState extends State<_ConnectPage> {
         Panel(
           child: Column(
             children: [
+              const ListTile(
+                title: Text('矢量地图'),
+                subtitle: Text('启用后由 OpenFreeMap 按需加载，不参与密钥检测。'),
+              ),
               for (final item in functions.entries)
                 ListTile(
                   title: Text(item.value),
@@ -573,8 +602,8 @@ class _ConnectState extends State<_ConnectPage> {
                       : null,
                 ),
               const ListTile(
-                title: Text('实时定位与前台导航 · 实验功能'),
-                subtitle: Text('使用时验证坐标转换和路段详情。支持自定义车标与本机语音。'),
+                title: Text('实时定位与导航 · 实验功能'),
+                subtitle: Text('Web 服务不含导航 SDK。应用根据手机定位和路线详情计算进度，使用本机语音播报。'),
               ),
             ],
           ),
@@ -583,7 +612,9 @@ class _ConnectState extends State<_ConnectPage> {
         if (tested != null)
           FilledButton(
             onPressed: busy ? null : save,
-            child: Text(tested!.enabled.length == 3 ? '启用服务' : '仅启用可用功能'),
+            child: Text(
+              tested!.enabled.containsAll(functions.keys) ? '启用服务' : '仅启用可用功能',
+            ),
           ),
       ],
     ),

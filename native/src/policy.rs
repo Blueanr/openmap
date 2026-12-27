@@ -96,6 +96,7 @@ impl Capabilities {
         ];
         [
             "map",
+            "locate",
             "search",
             "plan",
             "navigation",

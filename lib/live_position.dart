@@ -110,6 +110,14 @@ class LivePosition {
   }
 }
 
-String locationExplanation(Provider source, {bool once = false}) =>
-    '使用手机精确位置，向${source.label}发送${once ? '本次坐标' : '实时坐标（最多每秒一次）'}进行坐标转换和地图展示，可能消耗配额或产生费用。'
-    '${once ? '获取起点后立即停止定位。' : '仅在前台运行，可随时停止。'}不保存轨迹。';
+String locationExplanation(
+  Provider source, {
+  bool once = false,
+  bool navigation = false,
+}) =>
+    '使用手机精确位置，向${source.label}发送${once ? '本次坐标' : '实时坐标（最多每秒一次）'}进行坐标转换，可能消耗配额或产生费用。'
+    '${once
+        ? '获取起点后立即停止定位。'
+        : navigation
+        ? '结束导航后停止定位。'
+        : '仅在前台运行，可随时停止。'}不保存轨迹。';

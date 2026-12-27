@@ -50,6 +50,7 @@ class _PlaceSearchState extends State<PlaceSearch> {
                 radius: 16,
                 child: TextField(
                   controller: query,
+                  keyboardType: TextInputType.text,
                   autofocus: true,
                   onChanged: (s) => setState(() => term = s.trim()),
                   decoration: InputDecoration(

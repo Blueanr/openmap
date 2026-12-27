@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'core.dart' show arrivalTime, distanceLabel, minutes;
@@ -18,6 +20,7 @@ class LiveGuide extends StatefulWidget {
     required this.device,
     required this.manualStart,
     required this.media,
+    this.allowBackground = false,
     this.service,
   });
   final Profile profile;
@@ -25,6 +28,7 @@ class LiveGuide extends StatefulWidget {
   final WebPlace destination;
   final DeviceLocation device;
   final bool manualStart;
+  final bool allowBackground;
   final MediaPrefs media;
   final WebService? service;
   @override
@@ -48,6 +52,7 @@ class _LiveGuideState extends State<LiveGuide> with WidgetsBindingObserver {
       planner: widget.service ?? WebService(widget.profile),
       route: widget.route,
       manualStart: widget.manualStart,
+      allowBackground: widget.allowBackground,
       destination: widget.destination,
       media: widget.media,
     )..start();
@@ -57,7 +62,9 @@ class _LiveGuideState extends State<LiveGuide> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
-      trip.pause();
+      if (!trip.backgroundActive) trip.pause();
+    } else if (state == AppLifecycleState.resumed && trip.active) {
+      unawaited(widget.device.setAwake(true));
     }
   }
 
@@ -73,7 +80,8 @@ class _LiveGuideState extends State<LiveGuide> with WidgetsBindingObserver {
     _asking = true;
     final stop =
         trip.state == TripState.arrived ||
-        await confirm(context, '结束导航？', '将停止定位、地图刷新和语音播报。', '结束导航');
+        trip.state == TripState.ended ||
+        await confirm(context, '结束导航？', '将停止实时定位、导航服务和语音播报。', '结束导航');
     if (mounted && stop) Navigator.pop(context);
     _asking = false;
   }
@@ -125,7 +133,7 @@ class _LiveGuideState extends State<LiveGuide> with WidgetsBindingObserver {
                 children: [
                   Text(
                     p == null
-                        ? '前台导航 · 等待定位'
+                        ? '实时导航'
                         : p.action.isEmpty
                         ? '距本路段终点'
                         : '下一步',
@@ -159,7 +167,8 @@ class _LiveGuideState extends State<LiveGuide> with WidgetsBindingObserver {
   }
 
   Widget _message() {
-    final arrived = trip.state == TripState.arrived;
+    final arrived =
+        trip.state == TripState.arrived || trip.state == TripState.ended;
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
@@ -214,6 +223,13 @@ class _LiveGuideState extends State<LiveGuide> with WidgetsBindingObserver {
 
   Widget _bottom(double height) {
     final compact = height < 620;
+    final mode = switch (trip.backgroundMode) {
+      BackgroundMode.foreground => '仅前台',
+      BackgroundMode.waiting => '定位后开启锁屏引导',
+      BackgroundMode.requesting => '正在开启锁屏引导',
+      BackgroundMode.enabled => '锁屏引导已开启',
+      BackgroundMode.denied => '后台权限或通知不可用，仅前台',
+    };
     final colors = Theme.of(context).colorScheme;
     return Material(
       color: colors.surface,
@@ -249,7 +265,7 @@ class _LiveGuideState extends State<LiveGuide> with WidgetsBindingObserver {
             ListenableBuilder(
               listenable: widget.media,
               builder: (_, _) => Text(
-                '${widget.profile.source.label} · 实验性引导  /  ${trip.muted
+                '${widget.profile.source.label} · $mode  /  ${trip.muted
                     ? '已静音'
                     : widget.media.voiceAvailable
                     ? '本机语音'
@@ -327,7 +343,6 @@ class _LiveGuideState extends State<LiveGuide> with WidgetsBindingObserver {
                       position: trip.marker,
                       path: trip.route.geometry,
                       media: widget.media,
-                      service: widget.service,
                       bearing:
                           trip.progress?.bearing ?? trip.fix?.gps.bearing ?? 0,
                       onPan: () => setState(() => _follow = false),

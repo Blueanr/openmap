@@ -57,9 +57,7 @@ class _MapBrowserState extends State<MapBrowser> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     if (widget.route case final route?) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        mapKey.currentState?.fitPath(
-          route.geometry.isEmpty ? route.points : route.geometry,
-        );
+        mapKey.currentState?.fitPath(route.geometry);
       });
     }
   }
@@ -146,11 +144,7 @@ class _MapBrowserState extends State<MapBrowser> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final route = widget.route;
-    final path = route == null
-        ? const <List<num>>[]
-        : route.geometry.isEmpty
-        ? route.points
-        : route.geometry;
+    final path = route?.geometry ?? const <List<num>>[];
     return Column(
       children: [
         Expanded(
@@ -167,7 +161,6 @@ class _MapBrowserState extends State<MapBrowser> with WidgetsBindingObserver {
                 position: current?.place,
                 bearing: current?.gps.bearing ?? 0,
                 initialZoom: widget.destination == null ? 12 : 15,
-                service: widget.service,
                 follow: following,
                 onPan: () => setState(() => following = false),
                 onPick: overview
@@ -316,7 +309,9 @@ class _MapBrowserState extends State<MapBrowser> with WidgetsBindingObserver {
                 children: [
                   IconButton.filledTonal(
                     tooltip: tracking ? '回到我的位置' : '实时定位',
-                    onPressed: _locate,
+                    onPressed: widget.profile.enabled.contains('locate')
+                        ? _locate
+                        : null,
                     icon: Icon(
                       tracking && following
                           ? Icons.gps_fixed

@@ -1,5 +1,3 @@
-import 'dart:ui' as ui;
-
 import 'package:flutter/material.dart';
 
 import 'core.dart' show distanceLabel, minutes;
@@ -8,6 +6,7 @@ import 'device_location.dart';
 import 'live_guide.dart';
 import 'live_position.dart';
 import 'map_browser.dart';
+import 'online_map.dart';
 import 'personalization.dart';
 import 'web_service.dart';
 
@@ -55,6 +54,7 @@ class _WorkspaceState extends State<_Workspace> {
   late final _service = widget.home.service ?? WebService(widget.home.profile);
   Profile get profile => widget.home.profile;
   bool get _canSearch => profile.enabled.contains('search');
+  bool get _canLocate => profile.enabled.contains('locate');
   bool get _canMap => profile.enabled.contains('map');
   bool get _canPlan => profile.enabled.contains('plan');
   late bool _manual = !_canSearch;
@@ -65,10 +65,7 @@ class _WorkspaceState extends State<_Workspace> {
   WebPlace? _from, _to;
   List<WebRoute> _routes = [];
   int _selected = 0;
-  int _zoom = 15;
   WebRoute? get _route => _routes.isEmpty ? null : _routes[_selected];
-  bool get _hasLine => (_route?.points.length ?? 0) > 1;
-  ui.Image? _image;
   String? _loading, _error;
   VoidCallback? _retry;
 
@@ -78,7 +75,6 @@ class _WorkspaceState extends State<_Workspace> {
     for (final controller in [_city, _query, _lng, _lat, _scroll]) {
       controller.dispose();
     }
-    _image?.dispose();
     super.dispose();
   }
 
@@ -95,7 +91,7 @@ class _WorkspaceState extends State<_Workspace> {
   }
 
   // Transport enforces the eight-second timeout. Cancelling also invalidates
-  // callbacks already decoding an image or waiting in the event queue.
+  // callbacks waiting in the event queue.
   Future<void> _request<T>(
     String label,
     Future<T> Function() send,
@@ -111,7 +107,6 @@ class _WorkspaceState extends State<_Workspace> {
       }
       final result = await send();
       if (!mounted || !_requests.current(request)) {
-        if (result is ui.Image) result.dispose();
         return;
       }
       setState(() => _loading = null);
@@ -186,7 +181,6 @@ class _WorkspaceState extends State<_Workspace> {
     } else if (_field != null && _to != null) {
       _edit(null);
     } else {
-      _discardMap();
       _from = _to = null;
       _routes = [];
       _edit(_Field.destination);
@@ -227,23 +221,60 @@ class _WorkspaceState extends State<_Workspace> {
         target == null ||
         !route.navigable ||
         !_canMap ||
+        !_canLocate ||
         media == null) {
       return;
     }
     _opening = true;
     try {
-      if (!await confirm(
-            context,
-            '开始前台导航？',
-            '${_fromGps ? '起点变化时将从当前位置重新规划。' : '已手选起点，开始后将从手机当前位置重新规划。'}\n\n'
-                '${locationExplanation(profile.source)}偏航时会向同一平台重新算路。\n\n'
-                '实验性路线引导，可能误判路口和立交。请以现场交通标志为准，勿在驾驶时操作手机。切后台或锁屏会暂停。'
-                '${media.voiceAvailable ? '' : '当前无可用中文语音，仅有图文引导。'}',
-            '同意并开始',
-          ) ||
-          !mounted) {
-        return;
-      }
+      var background = true;
+      final allowBackground = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => StatefulBuilder(
+          builder: (_, change) => AlertDialog(
+            scrollable: true,
+            title: const Text('开始实时导航？'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${_fromGps ? '起点变化时' : '已手选起点，开始后'}将从当前位置重新规划。'
+                  '${locationExplanation(profile.source, navigation: true)}偏航时会向同一平台重新算路。',
+                ),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: const Text('后台与锁屏导航'),
+                  value: background,
+                  onChanged: (v) => change(() => background = v ?? false),
+                ),
+                Text(
+                  background
+                      ? '本次导航在锁屏或切换应用后继续定位、联网和播报。Android 需允许常驻通知，通知可能显示道路信息。请等提示已开启后再锁屏。'
+                      : '仅在前台引导，锁屏或切换应用后暂停。',
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '实验性引导，路口可能误判。请以现场标志为准，驾驶时请勿操作手机。'
+                  '${media.voiceAvailable ? '' : '当前仅有图文引导。'}',
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialog, background),
+                child: const Text('同意并开始'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (!mounted || allowBackground == null) return;
       await pushPage<void>(
         context,
         LiveGuide(
@@ -252,6 +283,7 @@ class _WorkspaceState extends State<_Workspace> {
           destination: target,
           media: media,
           manualStart: !_fromGps,
+          allowBackground: allowBackground,
           device: widget.home.device,
           service: widget.home.service,
         ),
@@ -272,9 +304,7 @@ class _WorkspaceState extends State<_Workspace> {
       return;
     }
     _edit(null);
-    _discardMap();
     _routes = [];
-    _zoom = 15;
     if (origin) {
       _fromGps = gps;
       _from = place;
@@ -282,7 +312,6 @@ class _WorkspaceState extends State<_Workspace> {
     } else {
       _from = null;
       _to = place;
-      _loadMap();
     }
   }
 
@@ -296,38 +325,7 @@ class _WorkspaceState extends State<_Workspace> {
         _routes = routes.take(3).toList();
         _selected = 0;
       });
-      _loadMap();
     }, _plan);
-  }
-
-  void _discardMap() {
-    _image?.dispose();
-    _image = null;
-  }
-
-  void _loadMap() {
-    if (!_canMap) return;
-    _discardMap();
-    _request(
-      '正在加载静态地图',
-      () async {
-        final bytes = await _service.map(_to!, route: _route, zoom: _zoom);
-        // Keep the provider image out of the shared ImageCache. Preserve all
-        // attribution and copyright marks by displaying the complete frame.
-        final codec = await ui.instantiateImageCodec(
-          bytes,
-          targetWidth: 660,
-          allowUpscaling: false,
-        );
-        try {
-          return (await codec.getNextFrame()).image;
-        } finally {
-          codec.dispose();
-        }
-      },
-      (image) => setState(() => _image = image),
-      _loadMap,
-    );
   }
 
   @override
@@ -474,10 +472,10 @@ class _WorkspaceState extends State<_Workspace> {
         ],
       ),
     );
-    if (start || _canMap) {
+    if (start && _canLocate || _canMap) {
       yield Wrap(
         children: [
-          if (start)
+          if (start && _canLocate)
             TextButton.icon(
               onPressed: _useGps,
               icon: const Icon(Icons.my_location),
@@ -522,8 +520,9 @@ class _WorkspaceState extends State<_Workspace> {
           ] else ...[
             TextField(
               controller: _city,
-              enableSuggestions: false,
-              autocorrect: false,
+              keyboardType: TextInputType.text,
+              enableSuggestions: true,
+              autocorrect: true,
               textInputAction: TextInputAction.next,
               onChanged: _changeQuery,
               decoration: const InputDecoration(
@@ -534,8 +533,9 @@ class _WorkspaceState extends State<_Workspace> {
             const SizedBox(height: 12),
             TextField(
               controller: _query,
-              enableSuggestions: false,
-              autocorrect: false,
+              keyboardType: TextInputType.text,
+              enableSuggestions: true,
+              autocorrect: true,
               textInputAction: TextInputAction.search,
               onChanged: _changeQuery,
               onSubmitted: (_) => _search(),
@@ -585,7 +585,8 @@ class _WorkspaceState extends State<_Workspace> {
       yield const SectionTitle('当前服务');
       yield Text(
         [
-          if (_canMap) '静态地图',
+          if (_canMap) '矢量地图',
+          if (_canLocate) '实时定位',
           if (_canSearch) '地点搜索',
           if (_canPlan) '驾车规划',
         ].join(' · '),
@@ -651,49 +652,23 @@ class _WorkspaceState extends State<_Workspace> {
       ),
     );
     yield _status();
-    if (_canMap && _loading == null && _error == null) {
-      if (_image case final image?) {
-        yield const SizedBox(height: 16);
-        yield Semantics(
-          image: true,
-          label: '${profile.source.label} · ${_hasLine ? '路线全览' : '终点位置'}',
-          child: AspectRatio(
-            aspectRatio: 660 / 380,
-            child: RawImage(image: image, fit: BoxFit.contain),
-          ),
-        );
-        yield Row(
-          children: [
-            Expanded(
-              child: Text(
-                _hasLine
-                    ? '路线全览 · 路径已简化'
-                    : _route == null
-                    ? '静态地图'
-                    : '路径缺失，仅显示终点',
-              ),
-            ),
-            if (!_hasLine)
-              for (final delta in [-1, 1])
-                IconButton(
-                  tooltip: delta == 1 ? '放大' : '缩小',
-                  onPressed: _zoom + delta < 4 || _zoom + delta > 17
-                      ? null
-                      : () {
-                          _zoom += delta;
-                          _loadMap();
-                        },
-                  icon: Icon(delta == 1 ? Icons.add : Icons.remove),
-                ),
-          ],
-        );
-      } else if (_from == null || _routes.isNotEmpty) {
-        yield TextButton(onPressed: _loadMap, child: const Text('加载地图'));
-      }
+    if (_canMap) {
+      yield const SizedBox(height: 12);
+      yield SizedBox(
+        height: 210,
+        child: OnlineMap(
+          profile: profile,
+          center: _to!,
+          marker: _to!,
+          path: _route?.geometry ?? const [],
+          preview: true,
+          follow: false,
+        ),
+      );
     }
     yield const SizedBox(height: 12);
     if (_from == null) {
-      if (_canPlan) {
+      if (_canPlan && _canLocate) {
         yield FilledButton.icon(
           onPressed: () {
             _edit(_Field.origin);
@@ -717,7 +692,11 @@ class _WorkspaceState extends State<_Workspace> {
       }
       yield const SizedBox(height: 8);
       yield FilledButton.icon(
-        onPressed: _canMap && _route!.navigable && widget.home.media != null
+        onPressed:
+            _canMap &&
+                _canLocate &&
+                _route!.navigable &&
+                widget.home.media != null
             ? _navigate
             : null,
         icon: const Icon(Icons.navigation),
@@ -727,10 +706,12 @@ class _WorkspaceState extends State<_Workspace> {
         child: Text(
           !_canMap
               ? '导航需先启用地图服务。'
+              : !_canLocate
+              ? '导航需先启用坐标转换。'
               : !_route!.navigable
               ? '缺少连续的路线或分步指引，仅可预览。'
               : _fromGps
-              ? '需要精确定位，锁屏或切后台将暂停。'
+              ? '需要精确定位，可在开始时选择后台与锁屏导航。'
               : '手选路线供预览，导航将从实时位置重新规划。',
           textAlign: TextAlign.center,
         ),
@@ -774,7 +755,6 @@ class _WorkspaceState extends State<_Workspace> {
           onTap: () {
             if (selected) return;
             setState(() => _selected = index);
-            _loadMap();
           },
         ),
       ),

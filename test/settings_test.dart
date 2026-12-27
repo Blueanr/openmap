@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -21,6 +22,13 @@ class _Probe extends WebService {
 }
 
 Future<void> _tap(WidgetTester t, Finder finder) async {
+  if (finder.evaluate().isEmpty) {
+    await t.scrollUntilVisible(
+      finder,
+      160,
+      scrollable: find.byType(Scrollable).first,
+    );
+  }
   await t.ensureVisible(finder);
   await t.pumpAndSettle();
   await t.tap(finder);
@@ -82,6 +90,8 @@ void main() {
         expect(field.autofillHints, isNull);
         expect(field.enableSuggestions, isFalse);
         expect(field.autocorrect, isFalse);
+        expect(find.textContaining('当前视口的地图瓦片和字形'), findsOneWidget);
+        expect(find.textContaining('OpenStreetMap'), findsOneWidget);
         for (final word in ['令牌', '部署', '服务地址', '个人服务', 'OPENMAP_TOKEN']) {
           expect(find.textContaining(word), findsNothing);
         }
@@ -91,7 +101,7 @@ void main() {
         expect(calls, isEmpty);
         await _tap(t, find.byType(Checkbox));
         await _tap(t, find.text('检测服务'));
-        expect(calls, unorderedEquals(['map', 'search', 'plan']));
+        expect(calls, unorderedEquals(['locate', 'search', 'plan']));
         expect(lastProbe.config.source, source);
         expect(lastProbe.config.apiKey, 'a' * 32);
         expect(prefs.current, isNull);
@@ -102,7 +112,10 @@ void main() {
         );
         await _tap(t, find.text('启用服务'));
         expect(prefs.current?.source, source);
+        expect(prefs.current?.enabled, {'map', 'locate', 'search', 'plan'});
+        expect(prefs.needsVectorConsent(source), isFalse);
         expect(find.textContaining('••••aaaa'), findsOneWidget);
+        expect(find.textContaining('矢量地图'), findsWidgets);
         expect(find.textContaining('a' * 32), findsNothing);
       },
       skip: !Preferences.allowWeb,
@@ -112,8 +125,8 @@ void main() {
   testWidgets(
     'recheck uses the stored key without autofill and failed replacement keeps it',
     (t) async {
-      final original = Profile(Provider.amap, 'a' * 32, {'plan'});
-      await prefs.save(original);
+      final original = Profile(Provider.amap, 'a' * 32, {'map', 'plan'});
+      await prefs.save(original, vectorConsent: true);
       await open(t);
       await _tap(t, find.text('编辑与重检'));
       expect(
@@ -123,7 +136,7 @@ void main() {
       await _tap(t, find.byType(Checkbox));
       await _tap(t, find.text('重新检测'));
       expect(lastProbe.config.apiKey, original.apiKey);
-      expect(prefs.current?.enabled, {'plan'});
+      expect(prefs.current?.enabled, {'map', 'plan'});
       run = (_) async {
         throw const ServiceError('auth');
       };
@@ -163,8 +176,67 @@ void main() {
       pending.complete();
       await t.pumpAndSettle();
       await _tap(t, find.text('仅启用可用功能'));
-      expect(prefs.current?.enabled, {'search'});
+      expect(prefs.current?.enabled, {'map', 'search'});
     },
     skip: !Preferences.allowWeb,
+  );
+
+  testWidgets(
+    'old profiles require fresh consent, keep the key out of the input and do not probe the map',
+    (t) async {
+      final old = Profile(Provider.amap, 'legacy-direct-key', {
+        'map',
+        'search',
+        'plan',
+      });
+      final record = jsonEncode(old.encode());
+      await Preferences.vault.write(key: 'amap', value: record);
+      await prefs.store.setString('current', 'amap');
+      await prefs.store.setBool('started', true);
+      await prefs.load();
+      await open(t);
+      expect(prefs.current, isNull);
+      expect(find.textContaining('待重新确认'), findsOneWidget);
+      await _tap(t, find.text(Provider.amap.label));
+      expect(find.textContaining('已保留旧版密钥'), findsOneWidget);
+      expect(find.textContaining(old.apiKey), findsNothing);
+      expect(
+        t.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
+      expect(t.widget<Checkbox>(find.byType(Checkbox)).value, isFalse);
+      await _tap(t, find.text('重新检测'));
+      expect(calls, isEmpty);
+      expect(prefs.current, isNull);
+      expect(await Preferences.vault.read(key: 'amap'), record);
+      await _tap(t, find.byType(Checkbox));
+      await _tap(t, find.text('重新检测'));
+      expect(calls, unorderedEquals(['locate', 'search', 'plan']));
+      expect(lastProbe.config.apiKey, old.apiKey);
+      expect(await Preferences.vault.read(key: 'amap'), record);
+      expect(prefs.current, isNull);
+      await _tap(t, find.text('启用服务'));
+      final saved = jsonDecode((await Preferences.vault.read(key: 'amap'))!);
+      expect(saved['vectorConsent'], isTrue);
+      expect(prefs.current?.enabled, {'map', 'locate', 'search', 'plan'});
+      expect(prefs.current?.apiKey, old.apiKey);
+      await prefs.load();
+      expect(prefs.current?.apiKey, old.apiKey);
+      expect(prefs.needsVectorConsent(Provider.amap), isFalse);
+    },
+    skip: !Preferences.allowWeb,
+  );
+
+  testWidgets(
+    'data and permissions discloses the tile host and per-trip location choice',
+    (t) async {
+      await t.pumpWidget(MaterialApp(home: SettingsPage(prefs)));
+      await _tap(t, find.text('数据与权限'));
+      expect(find.textContaining('OpenStreetMap'), findsOneWidget);
+      expect(find.textContaining('OpenFreeMap'), findsOneWidget);
+      expect(find.textContaining('普通定位仅在前台'), findsOneWidget);
+      expect(find.textContaining('每次出发时单独同意'), findsOneWidget);
+      expect(calls, isEmpty);
+    },
   );
 }

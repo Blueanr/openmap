@@ -8,14 +8,13 @@ import 'package:http/testing.dart';
 import 'package:openmap/web_service.dart';
 
 const fixtureKey = 'test-user-key-abcd';
-final png = base64Decode(
-  'iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAYAAABWKLW/AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAAMSURBVBhXY2AgCgAAACcAAWCd1pYAAAAASUVORK5CYII=',
-);
-
 Profile fixture(Provider p) =>
-    Profile(p, fixtureKey, {'map', 'search', 'plan'});
-Matcher failure(String code) =>
-    throwsA(isA<ServiceError>().having((e) => e.code, 'code', code));
+    Profile(p, fixtureKey, {'map', 'locate', 'search', 'plan'});
+Matcher failure(String code) => throwsA(
+  isA<ServiceError>()
+      .having((e) => e.code, 'code', code)
+      .having((e) => e.toString(), 'message', isNot(contains(fixtureKey))),
+);
 http.Response payload(Object value) =>
     http.Response.bytes(utf8.encode(jsonEncode(value)), 200);
 
@@ -41,6 +40,20 @@ void main() {
       expect(profile.maskedKey, '••••abcd');
       expect(profile.toString(), isNot(contains(fixtureKey)));
       expect(Profile.decode(profile.encode()).apiKey, fixtureKey);
+      expect(Profile.decode(profile.encode()).enabled, profile.enabled);
+      final saved = Profile(Provider.baidu, fixtureKey, {
+        'map',
+        'plan',
+        'search',
+      });
+      expect(Profile.decode(saved.encode()).enabled, saved.enabled);
+      expect(
+        () => Profile.decode({
+          ...profile.encode(),
+          'enabled': ['unrecognized'],
+        }),
+        throwsFormatException,
+      );
       expect(
         () => Profile.decode({...profile.encode(), 'token': 'legacy'}),
         throwsFormatException,
@@ -63,7 +76,15 @@ void main() {
     final other = amap ? Provider.baidu : Provider.amap;
     final search = amap ? '/v3/place/text' : '/place/v2/search';
     final route = amap ? '/v5/direction/driving' : '/directionlite/v1/driving';
-    final map = amap ? '/v3/staticmap' : '/staticimage/v2';
+    final convert = amap ? '/v3/assistant/coordinate/convert' : '/geoconv/v2/';
+    final converted = amap
+        ? {'status': '1', 'locations': '116.427287,39.904983'}
+        : {
+            'status': 0,
+            'result': [
+              {'x': 116.433692, 'y': 39.911101},
+            ],
+          };
     final samples = List.generate(
       110,
       (i) => [116.32 + i / 1000, 39.92 + i % 2 * .01],
@@ -117,7 +138,7 @@ void main() {
           requests.add(req);
           if (req.url.path == search) return payload(locations);
           if (req.url.path == route) return payload(driving);
-          return http.Response.bytes(png, 200);
+          return payload(converted);
         });
         final result = await service.search('北城', '湖畔书店 &key=other');
         expect(result.single.source, provider);
@@ -132,12 +153,10 @@ void main() {
         expect(first.seconds, 60);
         expect(first.tolls, 0);
         expect(first.steps, ['在2 号出口右转']);
-        expect(first.points.length, 60);
-        expect(first.points.first, samples.first);
-        expect(first.points.last, samples.last);
-        expect(await service.map(b, zoom: 14), png);
-        expect(await service.map(b, route: first), png);
-        expect(requests.map((r) => r.url.path), [search, route, map, map]);
+        expect(first.points, samples);
+        expect(first.geometry, same(first.points));
+        await service.locate(116.42, 39.90);
+        expect(requests.map((r) => r.url.path), [search, route, convert]);
         for (final req in requests) {
           expect(
             req.url.origin,
@@ -171,13 +190,8 @@ void main() {
           plan[amap ? 'show_fields' : 'coord_type'],
           amap ? 'cost,polyline' : 'bd09ll',
         );
-        final center = requests[2].url.queryParameters;
-        expect(center[amap ? 'location' : 'center'], '116.420000,39.930000');
-        expect(center['zoom'], '14');
-        final overlay = requests[3].url.queryParameters;
-        expect(overlay['paths'], contains('116.320000,39.920000;'));
-        expect(overlay.containsKey('zoom'), isFalse);
-        expect(overlay.containsKey('bbox'), !amap);
+        final fix = requests[2].url.queryParameters;
+        expect(fix[amap ? 'locations' : 'coords'], '116.420000,39.900000');
       },
     );
 
@@ -193,30 +207,45 @@ void main() {
         await expectLater(service.search('北城', ' '), failure('invalid'));
         await expectLater(service.plan(a, a), failure('invalid'));
         await expectLater(service.plan(a, third), failure('mismatch'));
-        await expectLater(service.map(third), failure('mismatch'));
-        await expectLater(service.map(a, zoom: 18), failure('invalid'));
+        await expectLater(service.plan(third, b), failure('mismatch'));
+        await expectLater(service.locate(0, 91), failure('invalid'));
         await expectLater(
-          service.map(WebPlace(provider, '', '', double.nan, 20)),
+          service.plan(a, WebPlace(provider, '', '', double.nan, 20)),
           failure('invalid'),
         );
         expect(calls, 0);
       },
     );
 
-    test('${provider.name} probes must verify usable responses', () async {
-      final service = mock(provider, (req) async {
-        if (req.url.path == map) return http.Response.bytes(png, 200);
-        return payload(req.url.path == search ? locations : driving);
-      });
-      for (final feature in ['map', 'search', 'plan']) {
-        await service.probe(feature);
-      }
-      final broken = mock(
-        provider,
-        (req) async => http.Response.bytes(png.take(8).toList(), 200),
-      );
-      await expectLater(broken.probe('map'), failure('unavailable'));
-    });
+    test(
+      '${provider.name} probes only the three Web APIs with public samples',
+      () async {
+        final requests = <Uri>[];
+        final service = mock(provider, (req) async {
+          requests.add(req.url);
+          if (req.url.path == convert) return payload(converted);
+          return payload(req.url.path == search ? locations : driving);
+        });
+        for (final feature in ['locate', 'search', 'plan']) {
+          await service.probe(feature);
+        }
+        // A local renderer permission must never trigger a platform request.
+        await expectLater(service.probe('map'), failure('invalid'));
+        expect(requests.map((url) => url.path), [convert, search, route]);
+        expect(
+          requests.first.queryParameters[amap ? 'locations' : 'coords'],
+          '116.421000,39.902300',
+        );
+        expect(requests[1].queryParameters[amap ? 'keywords' : 'query'], '北京站');
+        final broken = mock(
+          provider,
+          (req) async => payload({'status': amap ? 1 : 0}),
+        );
+        await expectLater(broken.probe('locate'), failure('conversion'));
+        await expectLater(broken.probe('search'), failure('unavailable'));
+        await expectLater(broken.probe('plan'), failure('unavailable'));
+      },
+    );
 
     test(
       '${provider.name} retains a route summary without step details',
@@ -245,7 +274,7 @@ void main() {
     );
 
     test(
-      '${provider.name} handles HTTP 200 static-map errors by type and hides upstream details',
+      '${provider.name} classifies errors inside HTTP 200 responses and hides upstream details',
       () async {
         final errors = amap
             ? {
@@ -260,9 +289,7 @@ void main() {
                 5: 'auth',
                 9: 'permission',
                 200: 'auth',
-                500: 'auth',
-                502: 'invalid',
-                506: 'invalid',
+                2: 'invalid',
                 210: 'ip',
                 211: 'signature',
                 240: 'permission',
@@ -280,7 +307,8 @@ void main() {
               'message': req.url.toString(),
             }),
           );
-          await expectLater(service.map(a), failure(entry.value));
+          await expectLater(service.search('测试', '测试'), failure(entry.value));
+          await expectLater(service.plan(a, b), failure(entry.value));
         }
       },
     );
@@ -321,11 +349,12 @@ void main() {
           headers: {'Location': 'https://unrelated.invalid'},
         );
       }
-      return http.Response.bytes(Uint8List(2 * 1024 * 1024 + 1), 200);
+      return http.Response.bytes(Uint8List(4 * 1024 * 1024 + 1), 200);
     });
     await expectLater(service.probe('search'), failure('unavailable'));
-    await expectLater(service.probe('map'), failure('unavailable'));
-    expect(calls, 2);
+    await expectLater(service.probe('plan'), failure('unavailable'));
+    await expectLater(service.probe('locate'), failure('unavailable'));
+    expect(calls, 3);
   });
   test('a late result after cancellation is discarded', () async {
     final result = Completer<http.Response>();

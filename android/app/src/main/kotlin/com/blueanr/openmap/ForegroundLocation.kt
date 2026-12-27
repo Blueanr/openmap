@@ -19,18 +19,28 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 
 /** Main-thread callbacks only. A stopped listener cannot publish into a later watch. */
-internal class ForegroundLocation(private val activity: Activity, messenger: BinaryMessenger) {
+internal class ForegroundLocation(
+    private val activity: Activity, messenger: BinaryMessenger, private val silence: () -> Unit
+) {
     companion object {
         const val REQUEST = 4303
     }
 
     private val channel = MethodChannel(messenger, "openmap/location")
-    private val manager = activity.getSystemService(LocationManager::class.java)
+    // The same application-scoped subscription feeds the current Flutter engine
+    // before and after promotion to a location foreground service.
+    private val manager = activity.applicationContext.getSystemService(LocationManager::class.java)
     private var session: Long? = null
     private var requesting = false
     private var listener: LocationListener? = null
     private var addedScreenFlag = false
+    private var hasFix = false
     var foreground = false
+    private val navigation = NavigationConnection(activity, {
+        foreground && session != null && hasFix && granted(ACCESS_FINE_LOCATION) &&
+            manager?.isLocationEnabled == true
+    }, ::fail)
+    val navigating get() = navigation.active
 
     init {
         channel.setMethodCallHandler { call, result ->
@@ -42,6 +52,16 @@ internal class ForegroundLocation(private val activity: Activity, messenger: Bin
                         start(ask = true)
                     }
                     "stop" -> if (session == (call.arguments as Number).toLong()) stop()
+                    "background" -> {
+                        if (call.arguments == true) {
+                            navigation.start(result)
+                        } else {
+                            if (foreground) navigation.stop() else fail("background")
+                            result.success(false)
+                        }
+                        return@setMethodCallHandler
+                    }
+                    "summary" -> navigation.summary(call.arguments as? String ?: "")
                     "awake" -> awake(foreground && call.arguments == true)
                     "openSettings" -> {
                         val intent = if (manager?.isLocationEnabled == false) {
@@ -77,7 +97,7 @@ internal class ForegroundLocation(private val activity: Activity, messenger: Bin
     fun leaveForeground() {
         foreground = false
         awake(false)
-        fail("background")
+        if (!navigating) fail("background")
     }
 
     fun close() {
@@ -88,12 +108,16 @@ internal class ForegroundLocation(private val activity: Activity, messenger: Bin
 
     private fun fail(error: String) {
         val id = session ?: return
+        awake(false)
         stop()
         channel.invokeMethod("update", mapOf("session" to id, "error" to error))
     }
 
     private fun stop() {
         session = null
+        hasFix = false
+        if (navigating) silence()
+        navigation.stop()
         listener?.let { runCatching { manager?.removeUpdates(it) } }
         listener = null
     }
@@ -105,6 +129,8 @@ internal class ForegroundLocation(private val activity: Activity, messenger: Bin
         requesting = false
         if (session != null) start(ask = false)
     }
+
+    fun notificationResult() = navigation.notificationResult()
 
     private fun start(ask: Boolean) {
         val id = session ?: return
@@ -148,7 +174,7 @@ internal class ForegroundLocation(private val activity: Activity, messenger: Bin
         private var latestGps = 0L
 
         override fun onLocationChanged(fix: Location) {
-            if (id != session || !foreground) return
+            if (id != session || (!foreground && !navigating)) return
             if (!granted(ACCESS_FINE_LOCATION)) return fail("denied")
             // Provider timestamps are monotonic even if the phone's clock changes.
             val elapsed = fix.elapsedRealtimeNanos
@@ -158,6 +184,8 @@ internal class ForegroundLocation(private val activity: Activity, messenger: Bin
             if (fix.provider == LocationManager.NETWORK_PROVIDER && latestGps > 0L &&
                 elapsed - latestGps < 5_000_000_000L) return
             latest = elapsed
+            if (fix.accuracy > 0f && fix.accuracy <= 40f) hasFix = true
+            if (!foreground) navigation.onBackgroundFix()
             channel.invokeMethod("update", mapOf(
                 "session" to id,
                 "time" to System.currentTimeMillis() - age / 1_000_000L,

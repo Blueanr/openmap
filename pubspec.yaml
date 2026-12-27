@@ -1,7 +1,7 @@
 name: openmap
-description: 择途 · 高德和百度 Web 服务直连、实时定位、前台驾车引导与离线模拟
+description: 择途 · 开源矢量地图、高德和百度 Web 服务直连、实时定位与锁屏语音引导
 publish_to: none
-version: 0.3.0+3
+version: 0.4.0+4
 
 environment:
   sdk: ^3.13.0
@@ -16,6 +16,8 @@ dependencies:
   http: ^1.6.0
   shared_preferences: ^2.5.5
   url_launcher: ^6.3.2
+  maplibre_gl: 0.28.2
+  coordtransform: 1.0.2
 
 dev_dependencies:
   flutter_test:

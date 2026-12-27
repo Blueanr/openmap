@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let media = GuidanceMedia()
-  private var location: ForegroundLocation?
+  private var location: NavigationLocation?
 
   override func application(
     _ application: UIApplication,
@@ -22,19 +22,25 @@ import UniformTypeIdentifiers
       name: "openmap/media", binaryMessenger: engineBridge.applicationRegistrar.messenger()
     )
     channel.setMethodCallHandler(media.handle)
-    location = ForegroundLocation(messenger: engineBridge.applicationRegistrar.messenger())
+    location = NavigationLocation(
+      messenger: engineBridge.applicationRegistrar.messenger(), media: media
+    )
   }
 }
 
-private final class ForegroundLocation: NSObject, CLLocationManagerDelegate {
+private final class NavigationLocation: NSObject, CLLocationManagerDelegate {
   private let channel: FlutterMethodChannel
+  private let media: GuidanceMedia
   private var session: Int?
   private var manager: CLLocationManager?
   private var latest = Date.distantPast
+  private var latestPrecise = Date.distantPast
   private var requested = false
+  private var keepAwake = false
   private var previousIdleSetting: Bool?
 
-  init(messenger: FlutterBinaryMessenger) {
+  init(messenger: FlutterBinaryMessenger, media: GuidanceMedia) {
+    self.media = media
     channel = FlutterMethodChannel(name: "openmap/location", binaryMessenger: messenger)
     super.init()
     channel.setMethodCallHandler { [weak self] call, result in
@@ -45,6 +51,10 @@ private final class ForegroundLocation: NSObject, CLLocationManagerDelegate {
         self, selector: #selector(leaveForeground(_:)), name: name, object: nil
       )
     }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(returnToForeground(_:)),
+      name: UIApplication.didBecomeActiveNotification, object: nil
+    )
   }
 
   private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -68,6 +78,12 @@ private final class ForegroundLocation: NSObject, CLLocationManagerDelegate {
       source.delegate = self
     case "stop":
       if let id = call.arguments as? Int, id == session { stop() }
+    case "background":
+      result(setBackground(call.arguments as? Bool == true))
+      return
+    case "summary":
+      // Core Location supplies the system status indicator on iOS.
+      break
     case "openSettings":
       guard let url = URL(string: UIApplication.openSettingsURLString) else {
         result(FlutterError(code: "unavailable", message: nil, details: nil))
@@ -82,12 +98,43 @@ private final class ForegroundLocation: NSObject, CLLocationManagerDelegate {
       }
       return
     case "awake":
-      awake(call.arguments as? Bool == true)
+      keepAwake = call.arguments as? Bool == true
+      awake(keepAwake)
     default:
       result(FlutterMethodNotImplemented)
       return
     }
     result(nil)
+  }
+
+  // A foreground navigation watch can be promoted only after consent and
+  // a fresh, accurate fix. Never request Always access or restart on launch.
+  private func setBackground(_ enabled: Bool) -> Bool {
+    if !enabled {
+      disableBackground()
+      if UIApplication.shared.applicationState == .background { stop() }
+      return true
+    }
+    // Core Location terminates the process if the location mode is absent.
+    guard let source = manager, session != nil,
+      UIApplication.shared.applicationState == .active,
+      source.authorizationStatus == .authorizedWhenInUse || source.authorizationStatus == .authorizedAlways,
+      source.accuracyAuthorization == .fullAccuracy,
+      (-8.0...2.0).contains(latestPrecise.timeIntervalSinceNow),
+      let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String],
+      modes.contains("location"), modes.contains("audio")
+    else { return false }
+    source.showsBackgroundLocationIndicator = true
+    source.allowsBackgroundLocationUpdates = true
+    source.startUpdatingLocation()
+    media.backgroundGuidance = true
+    return true
+  }
+
+  private func disableBackground() {
+    manager?.allowsBackgroundLocationUpdates = false
+    manager?.showsBackgroundLocationIndicator = false
+    media.backgroundGuidance = false
   }
 
   private func awake(_ enabled: Bool) {
@@ -103,32 +150,48 @@ private final class ForegroundLocation: NSObject, CLLocationManagerDelegate {
 
   @objc private func leaveForeground(_ notification: Notification) {
     awake(false)
-    fail("background")
+    if manager?.allowsBackgroundLocationUpdates != true { fail("background") }
+  }
+
+  @objc private func returnToForeground(_ notification: Notification) {
+    if session != nil && keepAwake { awake(true) }
   }
 
   private func stop() {
+    if session != nil {
+      keepAwake = false
+      awake(false)
+    }
     manager?.stopUpdatingLocation()
+    disableBackground()
     manager?.delegate = nil
     manager = nil
     session = nil
     requested = false
     latest = .distantPast
+    latestPrecise = .distantPast
   }
 
   private func fail(_ code: String) {
     guard let id = session else { return }
+    if media.backgroundGuidance { media.stop() }
     stop()
     channel.invokeMethod("update", arguments: ["session": id, "error": code])
   }
 
   private func denied() {
     guard let id = session else { return }
-    // The global switch can take time to read. Recheck the watch id on return.
+    // Revoke immediately. Reading the global switch to explain the error can
+    // take time, and must not leave any earlier location or prompt active.
+    if media.backgroundGuidance { media.stop() }
+    stop()
     DispatchQueue.global(qos: .userInitiated).async {
       let enabled = CLLocationManager.locationServicesEnabled()
       DispatchQueue.main.async { [weak self] in
-        guard let self = self, self.session == id else { return }
-        self.fail(enabled ? "denied" : "disabled")
+        guard let self = self, self.session == nil else { return }
+        self.channel.invokeMethod(
+          "update", arguments: ["session": id, "error": enabled ? "denied" : "disabled"]
+        )
       }
     }
   }
@@ -137,13 +200,18 @@ private final class ForegroundLocation: NSObject, CLLocationManagerDelegate {
     guard source === manager else { return }
     switch source.authorizationStatus {
     case .notDetermined:
+      guard UIApplication.shared.applicationState != .background else { return fail("background") }
       if !requested {
         requested = true
         source.requestWhenInUseAuthorization()
       }
     case .authorizedAlways, .authorizedWhenInUse:
       guard source.accuracyAuthorization == .fullAccuracy else { return fail("approximate") }
-      source.startUpdatingLocation()
+      if UIApplication.shared.applicationState != .background {
+        source.startUpdatingLocation()
+      } else if !source.allowsBackgroundLocationUpdates {
+        fail("background")
+      }
     case .restricted:
       fail("restricted")
     case .denied:
@@ -154,12 +222,17 @@ private final class ForegroundLocation: NSObject, CLLocationManagerDelegate {
   }
 
   func locationManager(_ source: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-    guard source === manager, let id = session, let fix = locations.last,
-      source.accuracyAuthorization == .fullAccuracy,
-      UIApplication.shared.applicationState != .background,
+    guard source === manager, let id = session else { return }
+    guard source.authorizationStatus == .authorizedWhenInUse || source.authorizationStatus == .authorizedAlways
+    else { return denied() }
+    guard source.accuracyAuthorization == .fullAccuracy else { return fail("approximate") }
+    guard source.allowsBackgroundLocationUpdates || UIApplication.shared.applicationState != .background,
+      let fix = locations.last,
       fix.horizontalAccuracy >= 0, fix.timestamp > latest,
       (-10.0...2.0).contains(fix.timestamp.timeIntervalSinceNow) else { return }
     latest = fix.timestamp
+    latestPrecise = fix.horizontalAccuracy > 0 && fix.horizontalAccuracy <= 40
+      ? fix.timestamp : .distantPast
     var data: [String: Any] = [
       "session": id, "lng": fix.coordinate.longitude, "lat": fix.coordinate.latitude,
       "time": Int64(fix.timestamp.timeIntervalSince1970 * 1000),
@@ -187,20 +260,29 @@ private final class GuidanceMedia: NSObject, UIDocumentPickerDelegate,
   private var picking: FlutterResult?
   private var image = false
   private var active = false
+  var backgroundGuidance = false
 
   override init() {
     super.init()
     speaker.delegate = self
+    speaker.usesApplicationAudioSession = true
     let center = NotificationCenter.default
     for event in [
       AVAudioSession.interruptionNotification, AVAudioSession.routeChangeNotification,
-      UIApplication.willResignActiveNotification
+      UIApplication.willResignActiveNotification, UIScene.willDeactivateNotification
     ] {
       center.addObserver(self, selector: #selector(interrupted(_:)), name: event, object: nil)
     }
   }
 
   @objc private func interrupted(_ notification: Notification) {
+    // Screen locking is not an audio interruption. Calls and lost routes must
+    // still cancel any outstanding cue, including during background guidance.
+    if notification.name == UIApplication.willResignActiveNotification ||
+      notification.name == UIScene.willDeactivateNotification {
+      if !backgroundGuidance { stop() }
+      return
+    }
     if notification.name == AVAudioSession.routeChangeNotification {
       guard let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
         reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
@@ -290,7 +372,7 @@ private final class GuidanceMedia: NSObject, UIDocumentPickerDelegate,
     active = true
   }
 
-  private func stop() {
+  func stop() {
     current = nil
     speaker.stopSpeaking(at: .immediate)
     player?.stop()
@@ -302,6 +384,10 @@ private final class GuidanceMedia: NSObject, UIDocumentPickerDelegate,
   }
 
   func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+    if current === utterance { stop() }
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
     if current === utterance { stop() }
   }
 

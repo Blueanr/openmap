@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,12 +14,23 @@ import 'package:openmap/web_service.dart';
 class _Device extends DeviceLocation {
   final fixes = StreamController<GpsFix>.broadcast();
   bool awake = false;
+  bool backgroundEnabled = false;
+  @override
+  Future<bool> background(bool enabled) async => backgroundEnabled = enabled;
+  @override
+  Future<void> summary(String text) async {}
   @override
   Stream<GpsFix> watch() => fixes.stream;
   @override
   Future<void> setAwake(bool enabled) async => awake = enabled;
-  void fix() =>
-      fixes.add(GpsFix(lng: 112, lat: 30, accuracy: 6, time: DateTime.now()));
+  void fix({int age = 2}) => fixes.add(
+    GpsFix(
+      lng: 112,
+      lat: 30,
+      accuracy: 6,
+      time: DateTime.now().subtract(Duration(seconds: age)),
+    ),
+  );
 }
 
 class _Api extends WebService {
@@ -59,23 +68,6 @@ class _Api extends WebService {
       ],
     ),
   ];
-  @override
-  Future<Uint8List> map(
-    WebPlace point, {
-    WebRoute? route,
-    int zoom = 15,
-  }) async => throw const ServiceError('network');
-  @override
-  Future<Uint8List> frame(
-    WebPlace center, {
-    required int zoom,
-    required int width,
-    required int height,
-    List<List<num>> path = const [],
-    WebPlace? marker,
-  }) async => base64Decode(
-    'iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAYAAABWKLW/AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAAMSURBVBhXY2AgCgAAACcAAWCd1pYAAAAASUVORK5CYII=',
-  );
 }
 
 Future<void> _pump(WidgetTester tester) async {
@@ -101,6 +93,7 @@ void main() {
       final api = _Api(
         Profile(small ? Provider.baidu : Provider.amap, 'fake-test-key', {
           'map',
+          'locate',
           'plan',
         }),
       );
@@ -150,6 +143,7 @@ void main() {
         scrollable: find.byType(Scrollable).first,
       );
       await tap(find.text('开始导航'));
+      expect(find.text('后台与锁屏导航'), findsOneWidget);
       await tap(find.text('同意并开始'));
       expect(find.byType(LiveGuide), findsOneWidget);
       expect(device.awake, isTrue);
@@ -157,7 +151,19 @@ void main() {
       await _pump(t);
       expect(api.conversions, 3);
       expect(find.text('右转进入乙路'), findsOneWidget);
-      expect(find.bySemanticsLabel('我的车标'), findsOneWidget);
+      final map = t.widget<OnlineMap>(find.byType(OnlineMap));
+      expect(map.position, isNotNull);
+      expect(map.media, isNotNull);
+      expect(device.backgroundEnabled, isTrue);
+      expect(find.textContaining('锁屏引导已开启'), findsOneWidget);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      expect(device.fixes.hasListener, isTrue);
+      await t.pump(const Duration(milliseconds: 1100));
+      device.fix(age: 0);
+      await t.pump();
+      expect(api.conversions, 4);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await _pump(t);
       await tap(find.byTooltip('静音'));
       expect(find.byTooltip('恢复播报'), findsOneWidget);
       await tap(find.text('全览'));
@@ -166,8 +172,10 @@ void main() {
       await _pump(t);
       await tap(find.text('结束导航'));
       expect(device.awake, isFalse);
+      expect(device.backgroundEnabled, isFalse);
       expect(device.fixes.hasListener, isFalse);
       expect(find.byType(LiveGuide), findsNothing);
+      await t.pumpWidget(const SizedBox.shrink());
       await device.fixes.close();
     });
   }

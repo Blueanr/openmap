@@ -22,7 +22,9 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        location = ForegroundLocation(this, flutterEngine.dartExecutor.binaryMessenger)
+        location = ForegroundLocation(this, flutterEngine.dartExecutor.binaryMessenger) {
+            output?.stop()
+        }
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "openmap/media")
         val audio = GuidanceAudio(this, channel)
         output = audio
@@ -142,15 +144,15 @@ class MainActivity : FlutterActivity() {
     override fun onRequestPermissionsResult(
         requestCode: Int, permissions: Array<out String>, grantResults: IntArray
     ) {
-        if (requestCode == ForegroundLocation.REQUEST) {
-            location?.permissionResult()
-        } else {
-            super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        when (requestCode) {
+            ForegroundLocation.REQUEST -> location?.permissionResult()
+            NavigationConnection.REQUEST -> location?.notificationResult()
+            else -> super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         }
     }
 
     override fun onPause() {
-        output?.stop()
+        if (location?.navigating != true) output?.stop()
         super.onPause()
     }
 

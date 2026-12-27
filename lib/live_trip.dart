@@ -3,11 +3,14 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
+import 'core.dart' show distanceLabel;
 import 'device_location.dart';
 import 'live_position.dart';
 import 'personalization.dart';
 import 'route_tracker.dart';
 import 'web_service.dart';
+
+enum BackgroundMode { foreground, waiting, requesting, enabled, denied }
 
 enum TripState {
   locating,
@@ -30,11 +33,17 @@ class LiveTrip extends ChangeNotifier {
     required this.route,
     required this.media,
     required bool manualStart,
+    this.allowBackground = false,
   }) : _needPlan = manualStart;
   final LivePosition position;
   final WebService planner;
   final WebPlace destination;
   final MediaPrefs media;
+  final bool allowBackground;
+  BackgroundMode backgroundMode = BackgroundMode.foreground;
+  bool get backgroundActive => backgroundMode == BackgroundMode.enabled;
+  int _session = 0;
+  String? _lastSummary;
   WebRoute route;
   TripState state = TripState.locating;
   String status = '正在获取精确位置';
@@ -66,7 +75,37 @@ class LiveTrip extends ChangeNotifier {
       ? 0
       : (route.seconds * (1 - (progress?.fraction ?? 0))).ceil();
 
+  Future<void> _enableBackground() async {
+    final session = _session;
+    backgroundMode = BackgroundMode.requesting;
+    final granted = await position.device.background(true);
+    if (session != _session || !active) return;
+    backgroundMode = granted ? BackgroundMode.enabled : BackgroundMode.denied;
+    notifyListeners();
+  }
+
+  @override
+  void notifyListeners() {
+    if (active && backgroundActive) {
+      final p = progress;
+      final label = p == null
+          ? status
+          : '${distanceLabel(p.toNext.round())} · $status';
+      if (label != _lastSummary) {
+        _lastSummary = label;
+        unawaited(position.device.summary(label));
+      }
+    }
+    super.notifyListeners();
+  }
+
   void _invalidate() {
+    _session++;
+    if (backgroundActive || backgroundMode == BackgroundMode.requesting) {
+      unawaited(position.device.background(false));
+    }
+    backgroundMode = BackgroundMode.foreground;
+    _lastSummary = null;
     _generation++;
     position.stop();
     planner.cancel();
@@ -96,6 +135,9 @@ class LiveTrip extends ChangeNotifier {
     state = TripState.locating;
     status = '正在获取精确位置';
     settingsNeeded = false;
+    backgroundMode = allowBackground
+        ? BackgroundMode.waiting
+        : BackgroundMode.foreground;
     _tracker = RouteTracker(route.legs);
     unawaited(position.device.setAwake(true));
     position.start(
@@ -126,6 +168,13 @@ class LiveTrip extends ChangeNotifier {
 
   void _fail(Object error) {
     _invalidate();
+    if (error is LocationFailure && error.code == 'ended') {
+      state = TripState.ended;
+      status = error.toString();
+      settingsNeeded = false;
+      notifyListeners();
+      return;
+    }
     _needPlan = true;
     state = TripState.failed;
     settingsNeeded = error is LocationFailure;
@@ -153,6 +202,9 @@ class LiveTrip extends ChangeNotifier {
   void _update(MapFix next) {
     if (!active) return;
     fix = next;
+    if (backgroundMode == BackgroundMode.waiting) {
+      unawaited(_enableBackground());
+    }
     if (state == TripState.replan) return;
     if (_needPlan || (!_began && _farFromStart(next.place))) {
       unawaited(_reroute(next.place, deviation: false));

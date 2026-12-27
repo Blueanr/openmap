@@ -24,6 +24,10 @@ class Preferences extends ChangeNotifier {
   ThemeMode theme = ThemeMode.system;
   bool started = false;
   final profiles = <Provider, Profile>{};
+  final _confirmed = <Provider>{};
+  bool needsVectorConsent(Provider source) =>
+      profiles.containsKey(source) && !_confirmed.contains(source);
+
   Profile? current;
   bool storageError = false;
   bool legacyRemoved = false;
@@ -37,8 +41,10 @@ class Preferences extends ChangeNotifier {
     started = store.getBool('started') ?? false;
     await media.load();
     profiles.clear();
+    _confirmed.clear();
     current = null;
     storageError = false;
+    legacyRemoved = false;
     if (!allowWeb) return;
     for (final provider in Provider.values) {
       try {
@@ -66,20 +72,34 @@ class Preferences extends ChangeNotifier {
           continue;
         }
         profiles[provider] = p;
+        // Until 0.3, "map" meant a provider's static image. That permission
+        // does not cover sending the visible region to a separate tile host.
+        // Keep old keys in the vault for the edit screen, never auto-select.
+        if (record['vectorConsent'] == true &&
+            p.enabled.contains('map') &&
+            p.enabled.length > 1) {
+          _confirmed.add(provider);
+        }
       } catch (_) {
         storageError = true;
       }
     }
+    final selected = store.getString('current');
     current = profiles.values
-        .where((p) => p.source.name == store.getString('current'))
+        .where(
+          (p) => p.source.name == selected && _confirmed.contains(p.source),
+        )
         .firstOrNull;
-    if (current == null && store.getString('current') != null) started = false;
+    if (current == null && selected != null) started = false;
   }
 
   Future<void> select(Profile? p) async {
     if (p == null) {
       await store.remove('current');
     } else {
+      if (!_confirmed.contains(p.source) || profiles[p.source] != p) {
+        throw const ServiceError('permission');
+      }
       await store.setString('current', p.source.name);
     }
     await store.setBool('started', true);
@@ -88,12 +108,21 @@ class Preferences extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> save(Profile p) async {
-    if (!allowWeb || !Profile.validKey(p.apiKey) || p.enabled.isEmpty) {
+  Future<void> save(Profile p, {required bool vectorConsent}) async {
+    if (!vectorConsent) throw const ServiceError('permission');
+    if (!allowWeb ||
+        !Profile.validKey(p.apiKey) ||
+        !p.enabled.contains('map') ||
+        p.enabled.length < 2 ||
+        !p.enabled.every(const {'map', 'locate', 'search', 'plan'}.contains)) {
       throw const ServiceError('invalid');
     }
-    await vault.write(key: p.source.name, value: jsonEncode(p.encode()));
+    await vault.write(
+      key: p.source.name,
+      value: jsonEncode({...p.encode(), 'vectorConsent': true}),
+    );
     profiles[p.source] = p;
+    _confirmed.add(p.source);
     legacyRemoved = false;
     await select(p);
   }
@@ -101,7 +130,15 @@ class Preferences extends ChangeNotifier {
   Future<void> remove(Provider source) async {
     await vault.delete(key: source.name);
     profiles.remove(source);
-    if (current?.source == source) await select(null);
+    _confirmed.remove(source);
+    if (current?.source == source) {
+      await select(null);
+      return;
+    }
+    if (store.getString('current') == source.name) {
+      await store.remove('current');
+      await store.remove('started');
+    }
     notifyListeners();
   }
 
@@ -120,6 +157,7 @@ class Preferences extends ChangeNotifier {
       await store.remove(key);
     }
     profiles.clear();
+    _confirmed.clear();
     current = null;
     storageError = false;
     legacyRemoved = false;

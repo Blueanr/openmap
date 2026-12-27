@@ -1,10 +1,9 @@
 import 'dart:async';
-import 'dart:typed_data';
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openmap/design.dart';
+import 'package:openmap/online_map.dart';
 import 'package:openmap/web_home.dart';
 import 'package:openmap/web_service.dart';
 
@@ -13,18 +12,7 @@ class _Service extends WebService {
     : super(Profile(provider, 'x' * 32, modules));
 
   final pending = <Completer<List<WebPlace>>>[];
-  final maps = <(WebPlace, WebRoute?, int)>[];
   final plans = <(WebPlace, WebPlace)>[];
-  Uint8List? image;
-  @override
-  Future<Uint8List> frame(
-    WebPlace center, {
-    required int zoom,
-    required int width,
-    required int height,
-    List<List<num>> path = const [],
-    WebPlace? marker,
-  }) async => throw const ServiceError('network');
 
   @override
   Future<List<WebPlace>> search(String city, String query) {
@@ -45,21 +33,11 @@ class _Service extends WebService {
           'steps': ['沿道路 $i 直行'],
           'points': [
             [from.lng, from.lat],
+            [from.lng + i * .001, from.lat + .01],
             [to.lng, to.lat],
           ],
         }),
     ];
-  }
-
-  @override
-  Future<Uint8List> map(
-    WebPlace point, {
-    WebRoute? route,
-    int zoom = 15,
-  }) async {
-    maps.add((point, route, zoom));
-    if (image != null) return image!;
-    throw const ServiceError('network');
   }
 }
 
@@ -87,7 +65,7 @@ Future<void> _open(WidgetTester tester, _Service service) async {
     await tester.pumpAndSettle();
   }
   expect(service.pending, isEmpty);
-  expect(service.maps, isEmpty);
+
   expect(service.plans, isEmpty);
 }
 
@@ -110,40 +88,38 @@ Future<void> _fill(
 }
 
 void main() {
-  testWidgets('map-only decodes the full image and zooms after selection', (
-    tester,
-  ) async {
+  testWidgets('preview opens the interactive vector map', (tester) async {
     final service = _Service({'map'});
-    final recorder = ui.PictureRecorder();
-    Canvas(recorder).drawPaint(Paint()..color = Colors.teal);
-    final picture = recorder.endRecording();
-    service.image = await tester.runAsync(() async {
-      final image = await picture.toImage(66, 38);
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      image.dispose();
-      picture.dispose();
-      return bytes!.buffer.asUint8List();
-    });
     await _open(tester, service);
     await _fill(tester, '112', '22', '用作终点');
-    // Decoding completes on the engine's real clock, independently of pumps.
-    for (var i = 0; i < 50 && find.byType(RawImage).evaluate().isEmpty; i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 10)),
-      );
-      await tester.pump();
-    }
-    final frame = tester.widget<RawImage>(find.byType(RawImage));
-    expect(frame.fit, BoxFit.contain);
-    expect(frame.image?.width, 66);
-    expect(service.maps.single.$3, 15);
+    final preview = tester.widget<OnlineMap>(find.byType(OnlineMap));
+    expect(preview.preview, isTrue);
+    expect(preview.marker?.lng, 112);
+    await _tap(tester, find.text('查看大图'));
+    expect(tester.widget<OnlineMap>(find.byType(OnlineMap)).preview, isFalse);
     await _tap(tester, find.byTooltip('放大'));
-    expect(service.maps.last.$3, 16);
-    await _tap(tester, find.byType(BackButton));
-    expect(find.text('输入坐标'), findsOneWidget);
     expect(service.pending, isEmpty);
     expect(service.plans, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets(
+    'city and address request the standard keyboard with suggestions',
+    (tester) async {
+      await _open(tester, _Service({'search'}));
+      for (final field in [
+        find.byType(TextField).first,
+        find.byType(TextField).last,
+      ]) {
+        await tester.showKeyboard(field);
+        final args = tester.testTextInput.setClientArgs!;
+        expect(args['obscureText'], isFalse);
+        expect(args['enableSuggestions'], isTrue);
+        expect(args['autocorrect'], isTrue);
+        expect(args['inputType']['name'], 'TextInputType.text');
+      }
+    },
+  );
 
   testWidgets('only the newest of 20 searches reaches the list', (
     tester,
@@ -163,7 +139,6 @@ void main() {
     }
     await _tap(tester, find.text('地点 19'));
     expect(find.textContaining('当前服务未启用驾车规划'), findsOneWidget);
-    expect(service.maps, isEmpty);
   });
 
   testWidgets(
@@ -219,13 +194,13 @@ void main() {
         ),
       );
       expect(button.onPressed, isNull);
-      expect(service.maps, isEmpty);
+
       expect(service.pending, isEmpty);
     },
   );
 
   testWidgets(
-    'map failure preserves routes and retries only the selected line',
+    'changing plans updates the vector path without a second search or plan',
     (tester) async {
       final service = _Service({'search', 'map', 'plan'});
       await _open(tester, service);
@@ -236,7 +211,8 @@ void main() {
       await tester.pumpAndSettle();
       await _tap(tester, find.text('北站'));
       await tester.pumpAndSettle();
-      expect(service.maps.single.$2, isNull);
+      OnlineMap view() => tester.widget<OnlineMap>(find.byType(OnlineMap));
+      expect(view().path, isEmpty);
       await _tap(tester, find.text('去这里'));
       await _fill(tester, '甲城', '起点', '搜索');
       service.pending.last.complete([
@@ -245,13 +221,13 @@ void main() {
       await tester.pumpAndSettle();
       await _tap(tester, find.text('南站'));
       await tester.pumpAndSettle();
-      expect(service.maps.last.$2!.seconds, 180);
+      expect(view().path[1].first, 115.001);
       await _tap(tester, find.textContaining('方案 2'));
       await tester.pumpAndSettle();
-      expect(service.maps.last.$2!.seconds, 360);
-      await _tap(tester, find.text('重试'));
-      expect(service.maps, hasLength(4));
+      expect(view().path[1].first, 115.002);
+      expect(service.pending, hasLength(2));
       expect(service.plans, hasLength(1));
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 }
